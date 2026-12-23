@@ -1,2025 +1,1053 @@
-Here's the complete rewritten code that implements all the requested logic (Startup Screen, Settings, Online Room with color assignment & skill bans, Helper/PvP modes with new damage values, and the new Rocket aiming system):
-
-```html
 <!DOCTYPE html>
-<html lang="zh">
+<html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-<title>Triangle Battle Arena - 联机版</title>
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>Battle Arena</title>
 <style>
-html,body{margin:0;padding:0;width:100%;height:100%;background:#0b0c10;overflow:hidden;touch-action:none;-webkit-user-select:none;user-select:none;font-family:Helvetica,Arial,sans-serif}
-canvas{display:block;width:100%;height:100%}
-input{outline:none;}
+  html, body {
+    margin: 0; padding: 0; background: #111; height: 100%;
+    overflow: hidden; font-family: Arial, sans-serif;
+    touch-action: none; -webkit-user-select: none; user-select: none;
+  }
+  #wrap { display: flex; justify-content: center; align-items: center; height: 100%; }
+  canvas {
+    background: #1e1e28; border: 2px solid #444; border-radius: 6px;
+    max-width: 100vw; max-height: 100vh; touch-action: none;
+  }
 </style>
 </head>
 <body>
-<canvas id="c"></canvas>
-<script src="https://unpkg.com/peerjs@1/dist/peerjs.min.js"></script>
+<div id="wrap">
+  <canvas id="game" width="800" height="600"></canvas>
+</div>
 <script>
-"use strict";
-
-const canvas = document.getElementById("c");
+const canvas = document.getElementById("game");
 const ctx = canvas.getContext("2d");
-let W = 0, H = 0;
+const W = canvas.width, H = canvas.height;
 
-function resize() {
-  const dpr = window.devicePixelRatio || 1;
-  W = window.innerWidth; H = window.innerHeight;
-  canvas.width = W * dpr; canvas.height = H * dpr;
-  canvas.style.width = W + "px"; canvas.style.height = H + "px";
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  if (game && game.deviceMode === "mobile") game.setupJoysticks();
-}
-window.addEventListener("resize", resize);
-
-function triPoints(x, y, r, angle) {
-  return [
-    [x + Math.cos(angle) * r, y + Math.sin(angle) * r],
-    [x + Math.cos(angle + 2.4) * r, y + Math.sin(angle + 2.4) * r],
-    [x + Math.cos(angle - 2.4) * r, y + Math.sin(angle - 2.4) * r],
-  ];
-}
-function drawTri(x, y, r, angle, fill) {
-  const p = triPoints(x, y, r, angle);
-  ctx.beginPath();
-  ctx.moveTo(p[0][0], p[0][1]);
-  ctx.lineTo(p[1][0], p[1][1]);
-  ctx.lineTo(p[2][0], p[2][1]);
-  ctx.closePath();
-  ctx.fillStyle = fill; ctx.fill();
-}
-const now = () => performance.now() / 1000;
-function drawHpBar(x, y, hp, maxHp, color = "#ff2e63") {
-  const bw = 42, bh = 5;
-  const bx = x - bw / 2, by = y - 32;
-  ctx.fillStyle = "#2b2d42"; ctx.fillRect(bx, by, bw, bh);
-  ctx.fillStyle = color; ctx.fillRect(bx, by, (bw * hp) / maxHp, bh);
-}
-const SPEED_MULT = 1.7;
-
-class Bullet {
-  constructor(x, y, angle, speed = 10, radius = 5, color = "#00fff5", piercing = false) {
-    this.x = x; this.y = y;
-    this.dx = Math.cos(angle); this.dy = Math.sin(angle);
-    this.speed = speed * SPEED_MULT; this.radius = radius;
-    this.color = color; this.piercing = piercing;
-    this.active = true; this.lockOnTarget = null; this.damageMult = 1;
-    this.fromHelper = false; this.ownerId = null;
-  }
-  update() {
-    if (this.lockOnTarget && this.lockOnTarget.isAlive) {
-      const d = Math.hypot(this.lockOnTarget.x - this.x, this.lockOnTarget.y - this.y);
-      if (d < 140) {
-        const ang = Math.atan2(this.lockOnTarget.y - this.y, this.lockOnTarget.x - this.x);
-        this.dx = Math.cos(ang); this.dy = Math.sin(ang);
+// ---------- AUDIO (WebAudio synth + speech synthesis) ----------
+const AUDIO = {
+  ctx: null,
+  enabled: true,
+  init(){
+    if (!this.ctx){
+      try { this.ctx = new (window.AudioContext || window.webkitAudioContext)(); }
+      catch(e){ this.enabled = false; }
+    }
+  },
+  tone(freq, dur, type="sine", vol=0.2){
+    if (!this.enabled) return;
+    this.init();
+    if (!this.ctx) return;
+    const o = this.ctx.createOscillator();
+    const g = this.ctx.createGain();
+    o.type = type; o.frequency.value = freq;
+    g.gain.value = vol;
+    o.connect(g); g.connect(this.ctx.destination);
+    const t = this.ctx.currentTime;
+    g.gain.setValueAtTime(vol, t);
+    g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+    o.start(t); o.stop(t + dur);
+  },
+  noise(dur, vol=0.15){
+    if (!this.enabled) return;
+    this.init();
+    if (!this.ctx) return;
+    const bufferSize = this.ctx.sampleRate * dur;
+    const buffer = this.ctx.createBuffer(1, bufferSize, this.ctx.sampleRate);
+    const data = buffer.getChannelData(0);
+    for (let i=0;i<bufferSize;i++) data[i] = Math.random()*2-1;
+    const src = this.ctx.createBufferSource();
+    src.buffer = buffer;
+    const g = this.ctx.createGain();
+    g.gain.value = vol;
+    src.connect(g); g.connect(this.ctx.destination);
+    src.start();
+  },
+  say(text, lang="en-US"){
+    if (!this.enabled) return;
+    try {
+      if ("speechSynthesis" in window){
+        const u = new SpeechSynthesisUtterance(text);
+        u.lang = lang; u.rate = 1.0; u.pitch = 1.0;
+        window.speechSynthesis.speak(u);
       }
-    }
-    this.x += this.dx * this.speed; this.y += this.dy * this.speed;
-    if (this.x < -20 || this.x > W + 20 || this.y < -20 || this.y > H + 20) this.active = false;
+    } catch(e){}
   }
-  draw() {
-    ctx.beginPath(); ctx.arc(this.x, this.y, this.radius, 0, Math.PI * 2);
-    ctx.fillStyle = this.color; ctx.fill();
-  }
-}
-
-class StrongBullet {
-  constructor(x, y, angle) {
-    this.x = x; this.y = y;
-    this.dx = Math.cos(angle); this.dy = Math.sin(angle);
-    this.speed = 17 * SPEED_MULT; this.radius = 14;
-    this.active = true; this.lockOnTarget = null; this.damageMult = 1;
-    this.fromHelper = false; this.piercing = true; this.ownerId = null;
-  }
-  update() {
-    if (this.lockOnTarget && this.lockOnTarget.isAlive) {
-      const d = Math.hypot(this.lockOnTarget.x - this.x, this.lockOnTarget.y - this.y);
-      if (d < 140) {
-        const ang = Math.atan2(this.lockOnTarget.y - this.y, this.lockOnTarget.x - this.x);
-        this.dx = Math.cos(ang); this.dy = Math.sin(ang);
-      }
-    }
-    this.x += this.dx * this.speed; this.y += this.dy * this.speed;
-    if (this.x < -30 || this.x > W + 30 || this.y < -30 || this.y > H + 30) this.active = false;
-  }
-  draw() {
-    const r = this.radius;
-    ctx.beginPath(); ctx.arc(this.x, this.y, r, 0, Math.PI * 2);
-    ctx.fillStyle = this.fromHelper ? "#bbbbbb" : "#ff2e63"; ctx.fill();
-    ctx.beginPath(); ctx.arc(this.x, this.y, r / 2, 0, Math.PI * 2);
-    ctx.fillStyle = "#ffffff"; ctx.fill();
-  }
-}
-
-class Rocket {
-  constructor(x, y, target, speed = 6.5, color = "#1a3a8a", fromHelper = false) {
-    this.x = x; this.y = y;
-    this.radius = 7; this.size = 8;
-    this.speed = speed * SPEED_MULT; this.color = color;
-    this.spawnTime = now(); this.lifetime = 2.5; this.active = true;
-    this.angle = target ? Math.atan2(target.y - y, target.x - x) : 0;
-    this.damage = 1; this.fromHelper = fromHelper; this.ownerId = null;
-    this.target = target;
-  }
-  update() {
-    const elapsed = now() - this.spawnTime;
-    if (elapsed > this.lifetime) { this.active = false; return; }
-    if (this.target && this.target.isAlive) {
-        const ang = Math.atan2(this.target.y - this.y, this.target.x - this.x);
-        // Smooth homing
-        let diff = ang - this.angle;
-        while(diff > Math.PI) diff -= Math.PI*2;
-        while(diff < -Math.PI) diff += Math.PI*2;
-        this.angle += diff * 0.1;
-    }
-    this.x += Math.cos(this.angle) * this.speed;
-    this.y += Math.sin(this.angle) * this.speed;
-    if (this.x < 5 || this.x > W - 5 || this.y < 5 || this.y > H - 5) this.active = false;
-  }
-  draw() { drawTri(this.x, this.y, this.size, this.angle, this.color); }
-}
-
-class PlayerRed {
-  constructor(x, y, hp = 20, ownerId = null) {
-    this.ownerId = ownerId;
-    this.x = x; this.y = y; this.radius = 18;
-    this.baseSpeed = 5.8 * SPEED_MULT; this.angle = 0;
-    this.maxHp = hp; this.hp = hp;
-    this.isAlive = true; this.score = 0; this.kills = 0;
-    this.strongBulletCd = 20; this.lastStrongBulletTime = -20;
-    this.rocketCd = 3; this.lastRocketTime = -3;
-    this.dashCd = 4; this.lastDashTime = -4; this.dashEndTime = 0;
-    this.equipped = [];
-    this.color = "#ff2e63";
-    
-    this.shieldHp = 0; this.shieldMax = 10; this.shieldCd = 30; this.shieldLastUsed = -30;
-    this.strikePending = false; this.isStriking = false;
-    this.strikeDir = [1, 0]; this.strikeTrail = [];
-    this.strikeCd = 15; this.strikeLastUsed = -15;
-    this.lockonActive = false; this.lockonSelecting = false;
-    this.lockonPath = []; this.lockonCircles = [];
-    this.lockonLocked = new Set();
-    this.lockonCd = 25; this.lockonLastUsed = -25;
-    this.fakeActive = false; this.fakeStart = 0; this.fakeDuration = 10;
-    this.fakeCd = 20; this.fakeLastUsed = -20;
-    this.fakeAbsorbed = 0; this.fakeOrbsAngle = 0;
-    this.fakeMode = "follow";
-    this.fakeOrbPositions = [null, null]; this.fakeOrbTargets = [null, null];
-    this.fakeOrbLastShoot = 0;
-    this.helpActive = false; this.helpStart = 0; this.helpDuration = 12;
-    this.helpCd = 30; this.helpLastUsed = -30;
-    this.helpers = [];
-    this.damageTakenThisLife = 0;
-    this.pvpMode = false; this.name = "Red";
-    
-    // New Rocket Aiming
-    this.rocketAiming = false;
-    this.rocketAimStart = [0,0];
-    this.rocketAimEnd = [0,0];
-  }
-  hasSkill(key) {
-    if (this.pvpMode && (key === "fake" || key === "help" || key === "lockon" || key === "rocket")) return false;
-    return this.equipped.includes(key);
-  }
-  triggerDash() {
-    const t = now();
-    if (t - this.lastDashTime >= this.dashCd) {
-      this.lastDashTime = t; this.dashEndTime = t + 0.18;
-    }
-  }
-  fireStrongBullet(enemies) {
-    const t = now();
-    if (t - this.lastStrongBulletTime >= this.strongBulletCd) {
-      this.lastStrongBulletTime = t;
-      const sb = new StrongBullet(this.x, this.y, this.angle);
-      sb.ownerId = this.ownerId;
-      const targets = this.pvpMode ? Object.values(game.remotePlayers || {}) : enemies;
-      let best = null, bestD = Infinity;
-      for (const e of targets) {
-        if (!e.isAlive) continue;
-        const d = Math.hypot(e.x - this.x, e.y - this.y);
-        if (d < bestD) { bestD = d; best = e; }
-      }
-      if (best) {
-        sb.angle = Math.atan2(best.y - this.y, best.x - this.x);
-        sb.dx = Math.cos(sb.angle); sb.dy = Math.sin(sb.angle);
-      }
-      return sb;
-    }
-    return null;
-  }
-  startRocketAim() {
-    if (this.pvpMode) return;
-    const t = now();
-    if (t - this.lastRocketTime >= this.rocketCd) {
-        this.rocketAiming = true;
-        this.rocketAimStart = [this.x, this.y];
-        this.rocketAimEnd = [this.x, this.y];
-    }
-  }
-  releaseRockets(enemies) {
-    if (!this.rocketAiming) return [];
-    this.rocketAiming = false;
-    this.lastRocketTime = now();
-    
-    const dist = Math.hypot(this.rocketAimEnd[0]-this.rocketAimStart[0], this.rocketAimEnd[1]-this.rocketAimStart[1]);
-    const r = Math.max(20, dist);
-    const cx = this.rocketAimEnd[0], cy = this.rocketAimEnd[1];
-    
-    const rockets = [];
-    const targets = enemies.filter(e => e.isAlive && Math.hypot(e.x-cx, e.y-cy) < r + e.radius);
-    if (targets.length > 0) {
-        for (const e of targets) {
-            for(let i=0; i<5; i++){
-                rockets.push(new Rocket(this.x, this.y, e, 5.5, "#1a3a8a", false));
-            }
-        }
-    }
-    return rockets;
-  }
-  activateShield() {
-    const t = now();
-    if (!this.hasSkill("shield")) return;
-    if (this.shieldHp > 0) return;
-    if (t - this.shieldLastUsed < this.shieldCd) return;
-    this.shieldHp = this.shieldMax;
-  }
-  tryArmStrike() {
-    const t = now();
-    if (!this.hasSkill("strike")) return;
-    if (this.isStriking) return;
-    if (t - this.strikeLastUsed < this.strikeCd) return;
-    this.strikePending = true;
-  }
-  beginStrike(angle) {
-    this.isStriking = true; this.strikePending = false;
-    this.strikeDir = [Math.cos(angle), Math.sin(angle)];
-    this.strikeLastUsed = now(); this.strikeTrail = [];
-  }
-  startCrashBounce(fromX, fromY) {
-    const dx = this.x - fromX, dy = this.y - fromY;
-    const d = Math.hypot(dx, dy) || 1;
-    this.x += (dx / d) * 120; this.y += (dy / d) * 120;
-    this.x = Math.max(this.radius, Math.min(W - this.radius, this.x));
-    this.y = Math.max(this.radius, Math.min(H - this.radius, this.y));
-  }
-  activateLockon() {
-    if (this.pvpMode) return;
-    const t = now();
-    if (!this.hasSkill("lockon")) return;
-    if (t - this.lockonLastUsed < this.lockonCd) return;
-    this.lockonSelecting = true; this.lockonActive = false;
-  }
-  commitLockon() {
-    this.lockonLastUsed = now();
-    this.lockonSelecting = false; this.lockonActive = true;
-    const expire = now() + 2;
-    for (const c of this.lockonPath) {
-      this.lockonCircles.push({ x: c.x, y: c.y, r: c.r, expire });
-      for (const e of game.enemies) {
-        if (e.isAlive && Math.hypot(e.x - c.x, e.y - c.y) < c.r + e.radius) this.lockonLocked.add(e);
-      }
-    }
-    this.lockonPath = [];
-  }
-  updateLockon() {
-    const t = now();
-    this.lockonCircles = this.lockonCircles.filter(c => c.expire > t);
-    for (const e of [...this.lockonLocked]) { if (!e.isAlive) this.lockonLocked.delete(e); }
-  }
-  getLockonTargets() {
-    if (!this.lockonActive || this.pvpMode) return [];
-    const alive = [];
-    for (const e of this.lockonLocked) if (e.isAlive) alive.push(e);
-    return alive;
-  }
-  activateFake() {
-    if (this.pvpMode) return;
-    const t = now();
-    if (!this.hasSkill("fake")) return;
-    if (this.fakeActive) return;
-    if (t - this.fakeLastUsed < this.fakeCd) return;
-    this.fakeActive = true; this.fakeStart = t; this.fakeAbsorbed = 0;
-    this.fakeMode = Math.random() < 0.5 ? "follow" : "attack";
-    this.fakeOrbPositions = [null, null]; this.fakeOrbTargets = [null, null];
-    this.fakeOrbLastShoot = 0; this.damageTakenThisLife = 0;
-  }
-  activateHelp() {
-    if (this.pvpMode) return;
-    const t = now();
-    if (!this.hasSkill("help")) return;
-    if (this.helpActive) return;
-    if (t - this.helpLastUsed < this.helpCd) return;
-    this.helpActive = true; this.helpStart = t; this.helpers = [];
-    for (let i = 0; i < 5; i++) {
-      const a = (i / 5) * Math.PI * 2;
-      this.helpers.push(new Helper(this.x + Math.cos(a) * 60, this.y + Math.sin(a) * 60, [...this.equipped]));
-    }
-  }
-  move(dx, dy, aimAngle) {
-    if (!this.isAlive) return;
-    if (this.isStriking) return;
-    let speedMult = 1.0;
-    if (this.pvpMode) speedMult = 1.3;
-    const speed = this.baseSpeed * speedMult * (now() < this.dashEndTime ? 2.6 : 1.0);
-    this.x = Math.max(this.radius, Math.min(W - this.radius, this.x + dx * speed));
-    this.y = Math.max(this.radius, Math.min(H - this.radius, this.y + dy * speed));
-    this.angle = aimAngle;
-  }
-  updateStrike() {
-    if (!this.isStriking) return;
-    const speed = 22 * SPEED_MULT;
-    this.angle = Math.atan2(this.strikeDir[1], this.strikeDir[0]);
-    this.x += this.strikeDir[0] * speed; this.y += this.strikeDir[1] * speed;
-    if (this.x < this.radius || this.x > W - this.radius ||
-        this.y < this.radius || this.y > H - this.radius) {
-      this.x = Math.max(this.radius, Math.min(W - this.radius, this.x));
-      this.y = Math.max(this.radius, Math.min(H - this.radius, this.y));
-      this.isStriking = false; this.strikeTrail = [];
-    }
-    for (const tr of this.strikeTrail) tr.life -= 0.03;
-    this.strikeTrail = this.strikeTrail.filter(t => t.life > 0);
-  }
-  updateFake() {
-    if (!this.fakeActive) return;
-    if (this.pvpMode) { this.fakeActive = false; return; }
-    const t = now();
-    this.fakeOrbsAngle += 0.1;
-    if (this.fakeMode === "attack") {
-      for (let i = 0; i < 2; i++) {
-        let pos = this.fakeOrbPositions[i];
-        if (!pos) {
-          pos = { x: this.x + Math.cos(this.fakeOrbsAngle + i * Math.PI) * (this.radius || 20),
-                  y: this.y + Math.sin(this.fakeOrbsAngle + i * Math.PI) * (this.radius || 20) };
-          this.fakeOrbPositions[i] = pos;
-        }
-        if (!this.fakeOrbTargets[i] || !this.fakeOrbTargets[i].isAlive) {
-          const alive = game.enemies.filter(e => e.isAlive);
-          this.fakeOrbTargets[i] = alive.length ? alive[Math.floor(Math.random() * alive.length)] : null;
-        }
-        const tgt = this.fakeOrbTargets[i];
-        if (tgt) {
-          const dx = tgt.x - pos.x, dy = tgt.y - pos.y;
-          const d = Math.hypot(dx, dy) || 1;
-          if (d > 40) { pos.x += (dx / d) * 4.5; pos.y += (dy / d) * 4.5; }
-        }
-      }
-      if (t - this.fakeOrbLastShoot > 0.5) {
-        this.fakeOrbLastShoot = t;
-        for (let i = 0; i < 2; i++) {
-          const pos = this.fakeOrbPositions[i];
-          const tgt = this.fakeOrbTargets[i];
-          if (pos && tgt && tgt.isAlive) {
-            const ang = Math.atan2(tgt.y - pos.y, tgt.x - pos.x);
-            const b = new Bullet(pos.x, pos.y, ang, 11, 4, "#c77dff", false);
-            b.fromHelper = true; b.damageMult = 0.1;
-            game.redBullets.push(b);
-            this.fakeOrbPositions[i] = {
-              x: this.x + Math.cos(this.fakeOrbsAngle * 2 + i * Math.PI * 1.4) * 80,
-              y: this.y + Math.sin(this.fakeOrbsAngle * 2 + i * Math.PI * 1.4) * 80,
-            };
-            this.fakeOrbTargets[i] = null;
-          }
-        }
-      }
-    }
-    if (t - this.fakeStart >= this.fakeDuration) {
-      const diff = game.difficultyKey;
-      const mult = (diff === "master" || diff === "hell") ? 0.5 : 1.0;
-      const heal = Math.floor(this.fakeAbsorbed * 1.5 * mult);
-      this.hp = Math.min(this.maxHp, this.hp + heal);
-      this.fakeActive = false; this.fakeLastUsed = t; this.fakeAbsorbed = 0;
-      this.fakeOrbPositions = [null, null]; this.fakeOrbTargets = [null, null];
-      this.takeMandatoryDamage(1);
-    }
-  }
-  takeMandatoryDamage(n) { this.hp -= n; if (this.hp <= 0) { this.hp = 0; this.isAlive = false; } }
-  takeDamage(n = 1) {
-    if (this.isStriking) return;
-    if (this.fakeActive && !this.pvpMode) { this.fakeAbsorbed += n; return; }
-    if (this.shieldHp > 0) {
-      const absorbed = Math.min(this.shieldHp, n);
-      this.shieldHp -= absorbed; n -= absorbed;
-      if (this.shieldHp <= 0) { this.shieldHp = 0; this.shieldLastUsed = now(); }
-    }
-    if (n <= 0) return;
-    this.hp -= n; this.damageTakenThisLife += n;
-    if (this.hp <= 0) { this.hp = 0; this.isAlive = false; }
-  }
-  onKill() {
-    this.kills++;
-    if (!this.pvpMode && this.kills % 25 === 0) this.hp = Math.min(this.maxHp, this.hp + 10);
-  }
-}
-
-class Helper {
-  constructor(x, y, equipped) {
-    this.x = x; this.y = y; this.radius = 12;
-    this.baseSpeed = 5.0 * SPEED_MULT; this.angle = 0;
-    this.equipped = equipped; this.maxHp = 25; this.hp = 25; this.isAlive = true;
-    this.lastShot = 0; this.lastRocket = 0; this.lastShield = -30; this.lastBeam = 0;
-    this.shieldHp = 0; this.roamAngle = Math.random() * Math.PI * 2; this.roamTimer = 0;
-    this.skillTimer = Math.random() * 2; this.isStriking = false; this.strikeDir = [1, 0];
-  }
-  takeDamage(n) {
-    if (this.isStriking) return;
-    if (this.shieldHp > 0) {
-      const absorbed = Math.min(this.shieldHp, n);
-      this.shieldHp -= absorbed; n -= absorbed;
-      if (this.shieldHp < 0) this.shieldHp = 0;
-    }
-    if (n <= 0) return;
-    this.hp -= n;
-    if (this.hp <= 0) { this.hp = 0; this.isAlive = false; }
-  }
-  update(target, enemies, redBullets, redRockets) {
-    if (!this.isAlive || !target.isAlive) return;
-    const t = now();
-    this.roamTimer -= 0.016;
-    if (this.roamTimer <= 0) { this.roamAngle = Math.random() * Math.PI * 2; this.roamTimer = 1 + Math.random() * 2; }
-    const orbitX = target.x + Math.cos(this.roamAngle) * 140;
-    const orbitY = target.y + Math.sin(this.roamAngle) * 140;
-    const ox = orbitX - this.x, oy = orbitY - this.y;
-    const od = Math.hypot(ox, oy) || 1;
-    if (od > 20) { this.x += (ox / od) * this.baseSpeed; this.y += (oy / od) * this.baseSpeed; }
-    let best = null, bestD = Infinity;
-    for (const e of enemies) {
-      if (!e.isAlive) continue;
-      const ed = Math.hypot(e.x - this.x, e.y - this.y);
-      if (ed < bestD) { bestD = ed; best = e; }
-    }
-    if (best) this.angle = Math.atan2(best.y - this.y, best.x - this.x);
-    if (t - this.lastShot > 0.15) {
-      this.lastShot = t;
-      const b = new Bullet(this.x, this.y, this.angle, 11, 4, "#bbbbbb", false);
-      b.fromHelper = true; b.damageMult = 0.05; redBullets.push(b);
-    }
-    this.skillTimer -= 0.016;
-    if (this.skillTimer <= 0) {
-      this.skillTimer = 2 + Math.random() * 3;
-      const chosen = ["rocket", "beam", "shield", "dash"];
-      const pick = chosen[Math.floor(Math.random() * chosen.length)];
-      if (pick === "rocket" && t - this.lastRocket > 4 && best) {
-        this.lastRocket = t;
-        const r = new Rocket(this.x, this.y, best, 5.0, "#88aaff", true);
-        r.damage = 0.2; redRockets.push(r);
-      } else if (pick === "beam" && t - this.lastBeam > 6 && best) {
-        this.lastBeam = t;
-        const sb = new StrongBullet(this.x, this.y, this.angle);
-        sb.fromHelper = true; sb.speed = 17 * SPEED_MULT * 0.7;
-        sb.damageMult = 0.2;
-        game.redStrongBullets.push(sb);
-      } else if (pick === "shield" && this.shieldHp <= 0 && t - this.lastShield > 30) {
-        this.shieldHp = 5; this.lastShield = t;
-      } else if (pick === "dash") {
-        this.x += Math.cos(this.angle) * 30; this.y += Math.sin(this.angle) * 30;
-      }
-    }
-    this.x = Math.max(this.radius, Math.min(W - this.radius, this.x));
-    this.y = Math.max(this.radius, Math.min(H - this.radius, this.y));
-  }
-  draw() {
-    if (this.shieldHp > 0) {
-      ctx.strokeStyle = "#06d6a0"; ctx.lineWidth = 2;
-      ctx.beginPath(); ctx.arc(this.x, this.y, this.radius + 4, 0, Math.PI * 2); ctx.stroke();
-    }
-    drawTri(this.x, this.y, this.radius, this.angle, "#888888");
-    drawHpBar(this.x, this.y, this.hp, this.maxHp, "#bbbbbb");
-  }
-}
-
-class YellowTriangle {
-  constructor(x, y, hp = 77) {
-    this.x = x; this.y = y; this.radius = 22;
-    this.baseSpeed = 8.5 * SPEED_MULT; this.angle = 0;
-    this.maxHp = hp; this.hp = hp; this.isAlive = true;
-    this.preferredDistance = 260;
-    this.attackMode = "aim"; this.modeTimer = 0; this.aimDuration = 0.3;
-    this.rapidShootTimer = 0; this.rapidShootInterval = 0.1; this.rapidDuration = 3.0;
-    this.rapidShootStarted = 0;
-    this.powerChargeStart = 0; this.powerChargeDuration = 1.0; this.powerShootDone = false;
-    this.isCharging = false; this.isDashing = false; this.chargeStart = 0;
-    this.dashDir = [0, 0]; this.dashTravelled = 0; this.dashMaxDist = 0; this.dashHitDone = false;
-    this.crashCooldownUntil = 0; this.trail = [];
-    this.isDodging = false; this.dodgeDir = [0, 0]; this.dodgeStart = 0;
-    this.dodgeDuration = 0.35; this.dodgeCooldown = 0;
-    this.aimedAtDuration = 0; this.beingAimedAt = false;
-    this.speedBoostUntil = 0; this.sidestepCooldown = 0; this.canShoot = true;
-    this.target = null; this.lastTargetChange = 0;
-  }
-  takeDamage(n = 1) { this.hp -= n; if (this.hp <= 0) { this.hp = 0; this.isAlive = false; } }
-  tryDodge(threatX, threatY) {
-    const t = now();
-    if (t < this.dodgeCooldown) return false;
-    if (this.isDodging || this.isDashing || this.isCharging) return false;
-    const dx = this.x - threatX, dy = this.y - threatY;
-    const d = Math.hypot(dx, dy) || 1;
-    this.dodgeDir = [dx / d, dy / d];
-    this.isDodging = true; this.dodgeStart = t;
-    this.dodgeDuration = 0.35; this.dodgeCooldown = t + 1.2;
-    return true;
-  }
-  trySidestep() {
-    const t = now();
-    if (t < this.sidestepCooldown) return;
-    if (this.isDodging || this.isDashing || this.isCharging) return;
-    const side = Math.random() < 0.5 ? 1 : -1;
-    const px = -Math.sin(this.angle) * side;
-    const py = Math.cos(this.angle) * side;
-    this.dodgeDir = [px, py];
-    this.isDodging = true; this.dodgeStart = t;
-    this.dodgeDuration = 0.4; this.dodgeCooldown = t + 1.2; this.sidestepCooldown = t + 3.5;
-  }
-  tryDashThroughRed(redX, redY) {
-    const t = now();
-    if (t < this.sidestepCooldown) return;
-    if (this.isDodging || this.isDashing || this.isCharging) return;
-    const dx = redX - this.x, dy = redY - this.y;
-    const d = Math.hypot(dx, dy) || 1;
-    this.dodgeDir = [dx / d, dy / d];
-    this.isDodging = true; this.dodgeStart = t;
-    this.dodgeDuration = 0.3; this.dodgeCooldown = t + 1.0; this.sidestepCooldown = t + 4.0;
-  }
-  triggerCrash(target) {
-    if (this.isCharging || this.isDashing) return;
-    this.attackMode = "crash"; this.isCharging = true; this.chargeStart = now();
-    const dx = target.x - this.x, dy = target.y - this.y;
-    const d = Math.hypot(dx, dy) || 1;
-    this.dashDir = [dx / d, dy / d];
-    this.dashMaxDist = Math.max(W, H) * 1.5; this.dashTravelled = 0; this.dashHitDone = false;
-  }
-  updateDash(target, allTargets) {
-    const elapsed = now() - this.chargeStart;
-    if (this.isCharging) {
-      if (elapsed >= 0.4) { this.isCharging = false; this.isDashing = true; }
-    } else if (this.isDashing) {
-      const sp = this.baseSpeed * 5;
-      this.x += this.dashDir[0] * sp; this.y += this.dashDir[1] * sp;
-      this.dashTravelled += sp;
-      for (const h of (game.player.helpActive ? game.player.helpers : [])) {
-          if (h.isAlive && Math.hypot(h.x - this.x, h.y - this.y) < this.radius + h.radius) {
-            if (h.isStriking) {
-              h.isStriking = false;
-              h.x -= this.dashDir[0] * 100; h.y -= this.dashDir[1] * 100;
-              h.x = Math.max(h.radius, Math.min(W - h.radius, h.x));
-              h.y = Math.max(h.radius, Math.min(H - h.radius, h.y));
-              this.startBounce(); this.dashHitDone = true;
-            } else { h.takeDamage(10); this.dashHitDone = true; }
-          }
-      }
-      if (!this.dashHitDone) {
-        for (const t of allTargets) {
-          if (t.isAlive && Math.hypot(t.x - this.x, t.y - this.y) < this.radius + (t.radius||18)) {
-             if (t.isStriking) { t.startCrashBounce(this.x, this.y); this.startBounce(); }
-             else { t.takeDamage(5); }
-             this.dashHitDone = true; break;
-          }
-        }
-      }
-      if (this.x < this.radius || this.x > W - this.radius ||
-          this.y < this.radius || this.y > H - this.radius ||
-          this.dashTravelled >= this.dashMaxDist) {
-        this.isDashing = false; this.trail = [];
-        this.x = Math.max(this.radius, Math.min(W - this.radius, this.x));
-        this.y = Math.max(this.radius, Math.min(H - this.radius, this.y));
-        this.crashCooldownUntil = now() + 4;
-        this.attackMode = "aim"; this.modeTimer = now() + this.aimDuration;
-      }
-    }
-  }
-  startBounce() {
-    this.isDashing = false; this.isCharging = false;
-    this.x -= this.dashDir[0] * 150; this.y -= this.dashDir[1] * 150;
-    this.x = Math.max(this.radius, Math.min(W - this.radius, this.x));
-    this.y = Math.max(this.radius, Math.min(H - this.radius, this.y));
-    this.trail = []; this.attackMode = "aim";
-    this.modeTimer = now() + this.aimDuration; this.crashCooldownUntil = now() + 3;
-  }
-  update(target, enemyBullets, allTargets) {
-    if (!this.isAlive) return;
-    
-    // Target Re-evaluation
-    const t = now();
-    if (!this.target || !this.target.isAlive || t - this.lastTargetChange > 2) {
-        this.lastTargetChange = t;
-        let closest = null, minDist = Infinity;
-        for (const pt of allTargets) {
-            if (!pt.isAlive) continue;
-            const d = Math.hypot(pt.x - this.x, pt.y - this.y);
-            if (d < minDist) { minDist = d; closest = pt; }
-        }
-        this.target = closest;
-    }
-    if (!this.target) return;
-    target = this.target;
-
-    const dx = target.x - this.x, dy = target.y - this.y;
-    const dist = Math.hypot(dx, dy) || 1;
-    this.angle = Math.atan2(dy, dx);
-    if (this.isDodging) {
-      const f = (t - this.dodgeStart) / this.dodgeDuration;
-      if (f >= 1) this.isDodging = false;
-      else {
-        const sp = this.baseSpeed * 3;
-        this.x += this.dodgeDir[0] * sp; this.y += this.dodgeDir[1] * sp;
-        this.x = Math.max(this.radius, Math.min(W - this.radius, this.x));
-        this.y = Math.max(this.radius, Math.min(H - this.radius, this.y));
-        return;
-      }
-    }
-    if (this.isCharging || this.isDashing) {
-      this.trail.push({ x: this.x, y: this.y, a: this.angle, life: 0.35 });
-      for (const tr of this.trail) tr.life -= 0.03;
-      this.trail = this.trail.filter(t => t.life > 0);
-      this.updateDash(target, allTargets);
-      return;
-    }
-    let speed = this.baseSpeed;
-    if (t < this.speedBoostUntil) speed *= 1.8;
-    if (this.beingAimedAt) {
-      this.aimedAtDuration += 0.016;
-      if (this.aimedAtDuration > 1.2 && t > this.speedBoostUntil) {
-        this.speedBoostUntil = t + 3.0; this.aimedAtDuration = 0;
-      }
-    } else { this.aimedAtDuration = Math.max(0, this.aimedAtDuration - 0.02); }
-    if (dist < 400 && Math.random() < 0.01) this.trySidestep();
-    if (dist < 250 && Math.random() < 0.008) this.tryDashThroughRed(target.x, target.y);
-    if (dist < this.preferredDistance - 25) { this.x -= (dx / dist) * speed * 0.6; this.y -= (dy / dist) * speed * 0.6; }
-    else if (dist > this.preferredDistance + 25) { this.x += (dx / dist) * speed * 0.6; this.y += (dy / dist) * speed * 0.6; }
-    else { const px = -dy / dist, py = dx / dist; this.x += px * speed * 0.5; this.y += py * speed * 0.5; }
-    if (this.attackMode === "aim") {
-      if (t >= this.modeTimer) { this.attackMode = "rapid"; this.rapidShootStarted = t; this.rapidShootTimer = t; }
-    } else if (this.attackMode === "rapid") {
-      if (t - this.rapidShootStarted > this.rapidDuration) { this.attackMode = "power"; this.powerChargeStart = t; this.powerShootDone = false; }
-      else if (this.canShoot && t - this.rapidShootTimer >= this.rapidShootInterval) {
-        this.rapidShootTimer = t;
-        enemyBullets.push(new Bullet(this.x, this.y, this.angle, 11, 6, "#ffe66d"));
-      }
-    } else if (this.attackMode === "power") {
-      if (t - this.powerChargeStart >= this.powerChargeDuration) {
-        const b = new Bullet(this.x, this.y, this.angle, 22, 12, "#ffffff", true);
-        b.damageMult = 2; enemyBullets.push(b);
-        this.powerShootDone = true;
-        if (t > this.crashCooldownUntil && Math.random() < 0.5) this.triggerCrash(target);
-        else { this.attackMode = "aim"; this.modeTimer = t + this.aimDuration; }
-      }
-    }
-    this.x = Math.max(this.radius, Math.min(W - this.radius, this.x));
-    this.y = Math.max(this.radius, Math.min(H - this.radius, this.y));
-  }
-  draw() {
-    for (const tr of this.trail) {
-      ctx.globalAlpha = Math.max(0, tr.life / 0.35) * 0.5;
-      drawTri(tr.x, tr.y, this.radius * 0.9, tr.a, "#ffffff");
-    }
-    ctx.globalAlpha = 1;
-    let color = "#f9d56e";
-    if (this.attackMode === "power") color = (Math.floor(now() * 15) % 2 === 0) ? "#ffddaa" : "#ff8800";
-    else if (this.isDodging) color = "#aaffaa";
-    else if (this.isCharging) color = (Math.floor(now() * 20) % 2 === 0) ? "#ffffff" : "#ffdddd";
-    else if (this.isDashing) color = "#ff5500";
-    else if (now() < this.speedBoostUntil) color = "#ffee88";
-    drawTri(this.x, this.y, this.radius, this.angle, color);
-    drawHpBar(this.x, this.y, this.hp, this.maxHp);
-    if (this.isCharging) {
-      ctx.strokeStyle = "#ff0000"; ctx.lineWidth = 2; ctx.setLineDash([6, 6]);
-      ctx.beginPath();
-      ctx.moveTo(this.x, this.y);
-      ctx.lineTo(this.x + this.dashDir[0] * 400, this.y + this.dashDir[1] * 400);
-      ctx.stroke(); ctx.setLineDash([]);
-    }
-    if (this.attackMode === "power") {
-      const f = (now() - this.powerChargeStart) / this.powerChargeDuration;
-      ctx.strokeStyle = `rgba(255,80,0,${0.4 + 0.6 * f})`;
-      ctx.lineWidth = 3;
-      ctx.beginPath(); ctx.arc(this.x, this.y, this.radius + 15 + f * 15, 0, Math.PI * 2); ctx.stroke();
-    }
-  }
-}
-
-class PurpleTriangle {
-  constructor(x, y) {
-    this.x = x; this.y = y;
-    this.radius = 23; this.speed = 3.6 * SPEED_MULT; this.angle = 0;
-    this.maxHp = 6; this.hp = 6; this.isAlive = true;
-    this.preferredDistance = 300;
-    this.lastShotTime = now(); this.shotInterval = 0.9;
-    this.target = null; this.lastTargetChange = 0;
-  }
-  takeDamage(n = 1) { this.hp -= n; if (this.hp <= 0) { this.hp = 0; this.isAlive = false; } }
-  update(target, enemyBullets, allTargets) {
-    if (!this.isAlive) return;
-    const t = now();
-    if (!this.target || !this.target.isAlive || t - this.lastTargetChange > 2) {
-        this.lastTargetChange = t;
-        let closest = null, minDist = Infinity;
-        for (const pt of allTargets) {
-            if (!pt.isAlive) continue;
-            const d = Math.hypot(pt.x - this.x, pt.y - this.y);
-            if (d < minDist) { minDist = d; closest = pt; }
-        }
-        this.target = closest;
-    }
-    if (!this.target) return;
-    target = this.target;
-
-    const dx = target.x - this.x, dy = target.y - this.y;
-    const dist = Math.hypot(dx, dy) || 1;
-    this.angle = Math.atan2(dy, dx);
-    if (dist < this.preferredDistance - 25) { this.x -= (dx / dist) * this.speed; this.y -= (dy / dist) * this.speed; }
-    else if (dist > this.preferredDistance + 25) { this.x += (dx / dist) * this.speed; this.y += (dy / dist) * this.speed; }
-    else { const px = dy / dist, py = -dx / dist; this.x += px * this.speed * 0.6; this.y += py * this.speed * 0.6; }
-    if (now() - this.lastShotTime >= this.shotInterval) {
-      this.lastShotTime = now();
-      const b = new Bullet(this.x, this.y, this.angle, 9, 6, "#c77dff");
-      b.damageMult = 0.5; enemyBullets.push(b);
-    }
-    this.x = Math.max(this.radius, Math.min(W - this.radius, this.x));
-    this.y = Math.max(this.radius, Math.min(H - this.radius, this.y));
-  }
-  draw() { drawTri(this.x, this.y, this.radius, this.angle, "#9d4edd"); drawHpBar(this.x, this.y, this.hp, this.maxHp); }
-}
-
-class GreenTriangle {
-  constructor(x, y) {
-    this.x = x; this.y = y; this.radius = 18;
-    this.speed = 4.5 * SPEED_MULT; this.angle = 0;
-    this.maxHp = 4; this.hp = 4; this.isAlive = true;
-    this.preferredDistance = 380; this.state = "firing";
-    this.fireCooldown = now() + 1.0; this.waitStart = 0; this.chargeStart = 0;
-    this.dashDir = [0, 0]; this.dashTravelled = 0; this.dashMaxDist = 0; this.dashHitDone = false;
-    this.target = null; this.lastTargetChange = 0;
-    this.lastStrongShot = 0;
-  }
-  takeDamage(n = 1) { this.hp -= n; if (this.hp <= 0) { this.hp = 0; this.isAlive = false; } }
-  update(target, enemyBullets, allTargets) {
-    if (!this.isAlive) return;
-    const t = now();
-    if (!this.target || !this.target.isAlive || t - this.lastTargetChange > 2) {
-        this.lastTargetChange = t;
-        let closest = null, minDist = Infinity;
-        for (const pt of allTargets) {
-            if (!pt.isAlive) continue;
-            const d = Math.hypot(pt.x - this.x, pt.y - this.y);
-            if (d < minDist) { minDist = d; closest = pt; }
-        }
-        this.target = closest;
-    }
-    if (!this.target) return;
-    target = this.target;
-
-    const dx = target.x - this.x, dy = target.y - this.y;
-    const dist = Math.hypot(dx, dy) || 1;
-    this.angle = Math.atan2(dy, dx);
-    if (this.state !== "dashing") {
-      if (dist > this.preferredDistance - 40) { this.x += (dx / dist) * this.speed; this.y += (dy / dist) * this.speed; }
-      else if (dist < this.preferredDistance - 100) { this.x -= (dx / dist) * this.speed; this.y -= (dy / dist) * this.speed; }
-    }
-    
-    // Green uses Strong Bullet (0.2 dmg) and Crash aim lesser time
-    if (this.state === "firing") {
-      if (t >= this.fireCooldown) {
-        if (t - this.lastStrongShot > 2) { // Strong Bullet
-            const sb = new StrongBullet(this.x, this.y, this.angle);
-            sb.fromHelper = true; sb.speed = 17 * SPEED_MULT * 0.7;
-            sb.damageMult = 0.2; sb.color = "#06d6a0";
-            enemyBullets.push(sb);
-            this.lastStrongShot = t;
-        } else { // Normal
-            enemyBullets.push(new Bullet(this.x, this.y, this.angle, 9, 6, "#06d6a0"));
-        }
-        this.state = "waiting"; this.waitStart = t;
-      }
-    } else if (this.state === "waiting") {
-      if (t - this.waitStart >= 2) { // reduced wait
-        this.state = "charging"; this.chargeStart = t;
-        this.dashDir = [dx / dist, dy / dist];
-        this.dashMaxDist = dist + 150; this.dashTravelled = 0; this.dashHitDone = false;
-      }
-    } else if (this.state === "charging") {
-      if (t - this.chargeStart >= 1.0) this.state = "dashing"; // lesser time
-    } else if (this.state === "dashing") {
-      const sp = this.speed * 5;
-      this.x += this.dashDir[0] * sp; this.y += this.dashDir[1] * sp;
-      this.dashTravelled += sp;
-      if (!this.dashHitDone && target.isAlive &&
-          Math.hypot(target.x - this.x, target.y - this.y) < this.radius + target.radius + this.radius * 0.5) {
-        target.takeDamage(3); this.dashHitDone = true;
-      }
-      if (this.dashTravelled >= this.dashMaxDist ||
-          this.x < this.radius || this.x > W - this.radius ||
-          this.y < this.radius || this.y > H - this.radius) {
-        this.state = "firing"; this.fireCooldown = now() + 2.0;
-      }
-    }
-    this.x = Math.max(this.radius, Math.min(W - this.radius, this.x));
-    this.y = Math.max(this.radius, Math.min(H - this.radius, this.y));
-  }
-  draw() {
-    let color = "#06d6a0";
-    if (this.state === "charging") color = (Math.floor(now() * 10) % 2 === 0) ? "#ffffff" : "#88ffcc";
-    else if (this.state === "dashing") color = "#00ff88";
-    drawTri(this.x, this.y, this.radius, this.angle, color);
-    drawHpBar(this.x, this.y, this.hp, this.maxHp);
-    if (this.state === "charging") {
-      ctx.strokeStyle = "#ffffff"; ctx.lineWidth = 2; ctx.setLineDash([6, 6]);
-      ctx.beginPath();
-      ctx.moveTo(this.x, this.y);
-      ctx.lineTo(this.x + this.dashDir[0] * this.dashMaxDist, this.y + this.dashDir[1] * this.dashMaxDist);
-      ctx.stroke(); ctx.setLineDash([]);
-    }
-  }
-}
-
-const DIFFICULTIES = {
-  news: { name: "NEWS", color: "#06d6a0", playerHp: 20,
-    startEnemies: { yellow: 0, purple: 3, green: 2 },
-    maxEnemies: { yellow: 0, purple: 3, green: 2 },
-    scoreForYellow: null, maxYellowsOnScreen: 0 },
-  battlers: { name: "BATTLERS", color: "#ff9f1c", playerHp: 60,
-    startEnemies: { yellow: 0, purple: 5, green: 3 },
-    maxEnemies: { yellow: 2, purple: 5, green: 3 },
-    scoreForYellow: 1500, maxYellowsOnScreen: 1 },
-  master: { name: "MASTER", color: "#ff2e63", playerHp: 30,
-    startEnemies: { yellow: 2, purple: 0, green: 4 },
-    maxEnemies: { yellow: 8, purple: 0, green: 4 },
-    scoreForYellow: 0, maxYellowsOnScreen: 99 },
-  hell: { name: "HELL", color: "#ff0000", playerHp: 20,
-    startEnemies: { yellow: 1, purple: 0, green: 0 },
-    maxEnemies: { yellow: 99, purple: 0, green: 0 },
-    scoreForYellow: 0, maxYellowsOnScreen: 99 },
 };
+
+// Unlock audio on first interaction (required by browsers)
+function unlockAudio(){
+  AUDIO.init();
+  if (AUDIO.ctx && AUDIO.ctx.state === "suspended") AUDIO.ctx.resume();
+}
+window.addEventListener("touchstart", unlockAudio, {once:true});
+window.addEventListener("mousedown", unlockAudio, {once:true});
+window.addEventListener("keydown", unlockAudio, {once:true});
+
+// ---------- SFX ----------
+const SFX = {
+  fireball(){ AUDIO.tone(660, 0.15, "sawtooth", 0.15); },
+  strike(){ AUDIO.noise(0.25, 0.25); AUDIO.tone(120, 0.3, "square", 0.2); },
+  fake(){ AUDIO.tone(440, 0.2, "sine", 0.15); AUDIO.tone(880, 0.2, "sine", 0.1); AUDIO.say("Fake mode!"); },
+  robots(){ AUDIO.tone(200, 0.15, "square", 0.15); AUDIO.tone(300, 0.15, "square", 0.15); AUDIO.say("Allied robots!"); },
+  hit(){ AUDIO.tone(300, 0.08, "square", 0.12); },
+  coin(){ AUDIO.tone(880, 0.08, "sine", 0.12); AUDIO.tone(1320, 0.08, "sine", 0.12); },
+  hurt(){ AUDIO.tone(150, 0.2, "sawtooth", 0.2); },
+  uiClick(){ AUDIO.tone(700, 0.06, "sine", 0.1); },
+  allyBreak(){ AUDIO.noise(0.2, 0.2); AUDIO.tone(180, 0.2, "square", 0.15); },
+  victory(){ AUDIO.tone(523, 0.15, "sine", 0.15); AUDIO.tone(659, 0.15, "sine", 0.15); AUDIO.tone(784, 0.3, "sine", 0.15); }
+};
+
+// ---------- COLORS ----------
+const WHITE=[255,255,255], BLACK=[0,0,0], RED=[220,50,50], GREEN=[50,200,50],
+      BLUE=[50,100,220], YELLOW=[240,220,60], GRAY=[120,120,120],
+      DARK=[30,30,40], CYAN=[80,220,220], ORANGE=[240,140,40],
+      PURPLE=[150,60,200], PINK=[230,120,170], LIME=[150,240,80];
+const PLAYER_COLORS = [BLUE,GREEN,RED,YELLOW,CYAN,PURPLE,PINK,LIME,ORANGE,WHITE];
+const PLAYER_COLOR_NAMES = ["BLUE","GREEN","RED","YELLOW","CYAN","PURPLE","PINK","LIME","ORANGE","WHITE"];
+const rgb = c => `rgb(${c[0]},${c[1]},${c[2]})`;
 
 const SKILLS = {
-  shield: { name: "SHIELD", cost: 300 },
-  strike: { name: "STRIKE", cost: 500 },
-  lockon: { name: "LOCKON", cost: 100 },
-  fake: { name: "FAKE", cost: 400 },
-  help: { name: "HELP", cost: 600 },
+  "Fireball":      {cost:100, type:"projectile", damage:25, cooldown:60,  speed:8,  color:ORANGE},
+  "Strike":        {cost:150, type:"aoe",        damage:40, cooldown:120, radius:90, color:RED},
+  "Fake":          {cost:200, type:"buff",       duration:480, cooldown:600, color:PURPLE},
+  "Allied Robots": {cost:250, type:"summon",     count:2, hp_ratio:1.0, damage_ratio:0.5, cooldown:900, color:GRAY}
 };
-const MAX_EQUIPPED = 3;
+const ENEMIES = {
+  "Goblin":   {hp:60,  speed:1.5, damage:8,  color:GREEN, reward:50},
+  "Orc":      {hp:100, speed:1.0, damage:14, color:RED,   reward:80},
+  "Skeleton": {hp:45,  speed:2.2, damage:6,  color:WHITE, reward:40},
+  "Demon":    {hp:140, speed:1.3, damage:18, color:[150,40,150], reward:120}
+};
 
-class Net {
-  constructor() {
-    this.peer = null; this.isHost = false; this.roomCode = "";
-    this.connections = {}; this.myId = "";
-    this.onPlayerJoin = null; this.onPlayerLeave = null; this.onData = null;
+const GAME_SETTINGS = {
+  mode: "touch",
+  keybinds: { "Fireball":"Digit1", "Strike":"Digit2", "Fake":"Digit3", "Allied Robots":"Digit4" },
+  player_color: BLUE,
+  player_shape_extra: false,
+  voice_enabled: true
+};
+
+// ---------- INPUT ----------
+const keysDown = {};
+const pointer = {x: W/2, y: H/2, down: false};
+function updatePointer(cx, cy){
+  const r = canvas.getBoundingClientRect();
+  pointer.x = (cx - r.left) * (W / r.width);
+  pointer.y = (cy - r.top)  * (H / r.height);
+}
+window.addEventListener("mousemove", e => updatePointer(e.clientX, e.clientY));
+canvas.addEventListener("mousedown", e => {
+  updatePointer(e.clientX, e.clientY); pointer.down = true;
+  handleTap(pointer.x, pointer.y);
+});
+window.addEventListener("mouseup", () => { pointer.down = false; });
+canvas.addEventListener("touchstart", e => {
+  e.preventDefault();
+  const t = e.changedTouches[0];
+  updatePointer(t.clientX, t.clientY); pointer.down = true;
+  handleTap(pointer.x, pointer.y);
+}, {passive:false});
+canvas.addEventListener("touchmove", e => {
+  e.preventDefault();
+  const t = e.changedTouches[0];
+  updatePointer(t.clientX, t.clientY);
+}, {passive:false});
+canvas.addEventListener("touchend", e => {
+  e.preventDefault(); pointer.down = false;
+}, {passive:false});
+window.addEventListener("keydown", e => { keysDown[e.code] = true; });
+window.addEventListener("keyup",   e => { keysDown[e.code] = false; });
+
+function dist(a,b){ return Math.hypot(a.x-b.x, a.y-b.y); }
+
+// ---------- PROJECTILE ----------
+class Projectile {
+  constructor(x,y,dx,dy,damage,color,speed,owner="player"){
+    this.x=x; this.y=y; this.dx=dx; this.dy=dy;
+    this.damage=damage; this.color=color; this.speed=speed;
+    this.radius=8; this.alive=true; this.owner=owner; this.is_flash=false;
   }
-  host() {
-    return new Promise((resolve, reject) => {
-      if (this.peer) { try { this.peer.destroy(); } catch(e){} }
-      this.peer = new Peer();
-      this.isHost = true;
-      this.peer.on('open', (id) => { this.myId = id; this.roomCode = id; resolve(id); });
-      this.peer.on('error', reject);
-      this.peer.on('connection', (conn) => {
-        this.connections[conn.peer] = conn;
-        conn.on('data', (data) => { if (this.onData) this.onData(conn.peer, data); });
-        conn.on('close', () => {
-          delete this.connections[conn.peer];
-          if (this.onPlayerLeave) this.onPlayerLeave(conn.peer);
-        });
-        if (this.onPlayerJoin) this.onPlayerJoin(conn.peer);
-      });
-    });
+  update(){
+    this.x += this.dx*this.speed; this.y += this.dy*this.speed;
+    if (this.x<0||this.x>W||this.y<0||this.y>H) this.alive=false;
   }
-  join(roomCode) {
-    return new Promise((resolve, reject) => {
-      if (this.peer) { try { this.peer.destroy(); } catch(e){} }
-      this.peer = new Peer();
-      this.isHost = false;
-      let resolved = false;
-      this.peer.on('open', () => {
-        this.myId = this.peer.id;
-        setTimeout(() => {
-          const conn = this.peer.connect(roomCode);
-          conn.on('open', () => {
-            if (resolved) return; resolved = true;
-            this.connections[roomCode] = conn; this.roomCode = roomCode;
-            conn.on('data', (data) => { if (this.onData) this.onData(roomCode, data); });
-            conn.on('close', () => {
-              delete this.connections[roomCode];
-              if (this.onPlayerLeave) this.onPlayerLeave(roomCode);
-            });
-            resolve(roomCode);
-          });
-          conn.on('error', (err) => { if (!resolved) { resolved = true; reject(err); } });
-        }, 1200);
-      });
-      this.peer.on('error', (err) => { if (!resolved) { resolved = true; reject(err); } });
-      setTimeout(() => { if (!resolved) { resolved = true; reject(new Error("连接超时")); } }, 15000);
-    });
-  }
-  broadcast(msg) { for (const id in this.connections) { try { this.connections[id].send(msg); } catch(e){} } }
-  sendTo(id, msg) { if (this.connections[id]) { try { this.connections[id].send(msg); } catch(e){} } }
-  close() {
-    if (this.peer) { try { this.peer.destroy(); } catch(e){} }
-    this.peer = null; this.connections = {};
+  draw(g){
+    g.fillStyle=rgb(this.color);
+    g.beginPath(); g.arc(this.x,this.y,this.radius,0,Math.PI*2); g.fill();
   }
 }
 
-class Game {
-  constructor() {
-    this.deviceMode = null; // null | "mobile" | "computer"
-    this.touchMode = false;
-    this.state = "device"; // device | lobby | lobby-room | control | difficulty | shop | playing | settings
-    this.difficultyKey = null;
-    this.difficulty = null;
-    this.buttons = [];
-    this.marks = 0;
-    this.ownedSkills = { shield: false, strike: false, lockon: false, fake: false, help: false };
-    this.equippedSkills = [];
-    this.player = null;
-    this.enemies = [];
-    this.redBullets = []; this.redStrongBullets = []; this.redRockets = [];
-    this.enemyBullets = []; this.enemyRockets = [];
-    this.isShooting = false; this.lastAutoShootTime = 0; this.autoShootInterval = 0.1;
-    this.mousePos = [W/2, H/2]; this.keys = {};
-    this.lJoy = { cx:0, cy:0, r:0, kx:0, ky:0, active:false };
-    this.rJoy = { cx:0, cy:0, r:0, kx:0, ky:0, active:false };
-    this.leftMoveDir = [0,0]; this.rightAimAngle = 0; this.rightFiring = false;
-    this.skillR = 32; this.rocketBtn = { cx:0, cy:0 }; this.powerBtn = { cx:0, cy:0 };
-    this.skillBtns = {}; this.powerShotPending = false; this.touches = new Map();
-    this.returnToModeOnAnyInput = false;
-    this.net = new Net();
-    this.roomInput = ""; this.nameInput = "";
-    this.pvpMode = false; this.remotePlayers = {};
-    this.lastSyncTime = 0; this._lastCrashHit = 0;
-    this.roomCustom = {
-      allowShield: true, allowStrike: true,
-      allowLockon: false, allowRocket: false, allowFake: false, allowHelp: false,
-      mode: "pvp" // pvp or helper
-    };
-    this.roomPlayersDead = {};
-    this.speedMult = 1;
+// ---------- ENEMY ----------
+class Enemy {
+  constructor(kind){
+    const d = ENEMIES[kind];
+    this.kind=kind; this.hp=d.hp; this.max_hp=d.hp;
+    this.speed=d.speed; this.damage=d.damage;
+    this.color=d.color; this.reward=d.reward;
+    const side = ["top","bottom","left","right"][Math.floor(Math.random()*4)];
+    if (side==="top"){ this.x=Math.random()*W; this.y=-30; }
+    else if (side==="bottom"){ this.x=Math.random()*W; this.y=H+30; }
+    else if (side==="left"){ this.x=-30; this.y=Math.random()*H; }
+    else { this.x=W+30; this.y=Math.random()*H; }
+    this.radius=18; this.attack_timer=0;
   }
-
-  setupJoysticks() {
-    const r = Math.min(W, H) * 0.13;
-    this.lJoy.r = r; this.rJoy.r = r;
-    this.lJoy.cx = r + 20; this.lJoy.cy = H - r - 20;
-    this.rJoy.cx = W - r - 20; this.rJoy.cy = H - r - 20;
-    this.lJoy.kx = this.lJoy.cx; this.lJoy.ky = this.lJoy.cy;
-    this.rJoy.kx = this.rJoy.cx; this.rJoy.ky = this.rJoy.cy;
-    this.skillR = 32;
-    const y0 = 50;
-    this.rocketBtn.cx = W - 40; this.rocketBtn.cy = y0;
-    this.powerBtn.cx = W - 110; this.powerBtn.cy = y0;
-    this.skillBtns = {};
-    this.refreshSkillBtns();
-  }
-
-  refreshSkillBtns() {
-    this.skillBtns = {};
-    let idx = 0;
-    const order = ["shield", "strike", "lockon", "fake", "help"];
-    for (const key of order) {
-      if (this.equippedSkills.includes(key)) {
-        this.skillBtns[key] = { cx: W - 180 - idx * 70, cy: 50 };
-        idx++;
+  update(px,py,all){
+    for (const o of all){
+      if (o===this) continue;
+      const dx=this.x-o.x, dy=this.y-o.y;
+      const d=Math.hypot(dx,dy);
+      const min=this.radius+o.radius+4;
+      if (d>0 && d<min){
+        const push=(min-d)/2;
+        this.x += (dx/d)*push; this.y += (dy/d)*push;
       }
     }
+    const dx=px-this.x, dy=py-this.y;
+    const d=Math.hypot(dx,dy);
+    if (d>0){ this.x += (dx/d)*this.speed; this.y += (dy/d)*this.speed; }
   }
+  draw(g){
+    g.fillStyle=rgb(this.color);
+    g.beginPath(); g.arc(this.x,this.y,this.radius,0,Math.PI*2); g.fill();
+    const bw=40, r=Math.max(0,this.hp/this.max_hp);
+    g.fillStyle="black"; g.fillRect(this.x-bw/2, this.y-this.radius-12, bw, 5);
+    g.fillStyle=rgb(RED); g.fillRect(this.x-bw/2, this.y-this.radius-12, bw*r, 5);
+  }
+}
 
-  async createRoom() {
-    if (typeof Peer === "undefined") { alert("PeerJS 未加载"); return; }
-    try {
-      const code = await this.net.host();
-      this.roomCode = code; this.state = "lobby-room";
-      this.net.onPlayerJoin = (id) => { console.log("玩家加入:", id); };
-      this.net.onPlayerLeave = (id) => { delete this.remotePlayers[id]; };
-      this.net.onData = (fromId, data) => this.onNetData(fromId, data);
-    } catch (e) { alert("创建房间失败: " + (e.message || e)); }
+// ---------- ALLY ----------
+class AllyRobot {
+  constructor(offset_angle){
+    this.x=W/2; this.y=H/2; this.radius=14;
+    this.max_hp=100; this.hp=100; this.damage=12;
+    this.speed=3; this.color=GRAY;
+    this.offset_angle=offset_angle; this.shoot_timer=0; this.alive=true;
   }
+  update(px,py,enemies,projectiles){
+    const tx = px + Math.cos(this.offset_angle)*60;
+    const ty = py + Math.sin(this.offset_angle)*60;
+    const dx = tx-this.x, dy = ty-this.y;
+    const d = Math.hypot(dx,dy);
+    if (d>4){ this.x += (dx/d)*this.speed; this.y += (dy/d)*this.speed; }
+    this.shoot_timer++;
+    if (this.shoot_timer>45 && enemies.length){
+      this.shoot_timer=0;
+      let nearest=enemies[0], nd=Infinity;
+      for (const e of enemies){ const dd=dist(e,this); if (dd<nd){nd=dd; nearest=e;} }
+      const ex=nearest.x-this.x, ey=nearest.y-this.y;
+      const el=Math.hypot(ex,ey);
+      if (el>0) projectiles.push(new Projectile(
+        this.x,this.y,ex/el,ey/el,this.damage,ORANGE,9,"ally"));
+    }
+    if (this.hp<=0) this.alive=false;
+  }
+  draw(g){
+    const r=this.radius;
+    g.fillStyle=rgb(this.color);
+    g.beginPath();
+    g.moveTo(this.x, this.y-r);
+    g.lineTo(this.x-r, this.y+r);
+    g.lineTo(this.x+r, this.y+r);
+    g.closePath(); g.fill();
+    g.strokeStyle="black"; g.lineWidth=2; g.stroke();
+    const bw=34, hr=Math.max(0,this.hp/this.max_hp);
+    g.fillStyle="black"; g.fillRect(this.x-bw/2, this.y-r-10, bw, 4);
+    g.fillStyle=rgb(GREEN); g.fillRect(this.x-bw/2, this.y-r-10, bw*hr, 4);
+  }
+}
 
-  async joinRoom() {
-    if (typeof Peer === "undefined") { alert("PeerJS 未加载"); return; }
-    if (!this.roomInput) { alert("请输入房间号"); return; }
-    try {
-      await this.net.join(this.roomInput);
-      this.roomCode = this.roomInput; this.state = "lobby-room";
-      this.net.onData = (fromId, data) => this.onNetData(fromId, data);
-    } catch (e) {
-      alert("加入失败: " + (e.message || e) + "\n\n若一直失败，可能是网络或公共服务器问题。");
-    }
+// ---------- FAKE ORB ----------
+class FakeOrb {
+  constructor(player, mode, angle){
+    this.player=player; this.mode=mode; this.angle=angle;
+    this.orbit_radius=45; this.x=player.x; this.y=player.y;
+    this.radius=9; this.color=PURPLE;
+    this.shoot_timer=0; this.alive=true;
   }
-
-  onNetData(fromId, data) {
-    if (!data || !data.type) return;
-    if (data.type === "state") { this.remotePlayers[fromId] = data.player; }
-    else if (data.type === "hit") { if (this.player && this.player.isAlive) this.player.takeDamage(data.damage); }
-    else if (data.type === "bullet") {
-      if (this.pvpMode && data.ownerId !== this.net.myId) {
-        const b = new Bullet(data.x, data.y, Math.atan2(data.dy, data.dx), 12, data.radius, "#ff8fa3");
-        b.damageMult = data.damage; this.enemyBullets.push(b);
-      }
-    } else if (data.type === "start") {
-      this.difficultyKey = data.diff;
-      this.difficulty = DIFFICULTIES[data.diff];
-      this.pvpMode = data.mode === "pvp";
-      this.roomCustom = data.custom || this.roomCustom;
-      this.startGame(this.deviceMode, data.diff, this.pvpMode, false);
-    } else if (data.type === "custom") { this.roomCustom = data.custom; }
-    else if (data.type === "dead") { this.roomPlayersDead[fromId] = true; }
-    else if (data.type === "back_to_room") { this.roomPlayersDead = {}; if (this.pvpMode) this.backToRoom(); }
-    else if (data.type === "leave") { delete this.remotePlayers[fromId]; }
-    else if (data.type === "assign_color") { 
-        if (this.player) this.player.color = data.color;
-        this.playerColor = data.color;
-    }
-    else if (data.type === "set_name") {
-        this.remotePlayers[fromId] = this.remotePlayers[fromId] || {};
-        this.remotePlayers[fromId].name = data.name;
-    }
-  }
-
-  syncState() {
-    if (!this.player) return;
-    this.net.broadcast({
-      type: "state",
-      player: { x: this.player.x, y: this.player.y, angle: this.player.angle, hp: this.player.hp, maxHp: this.player.maxHp, name: this.nameInput || "Player", color: this.player.color }
-    });
-  }
-
-  startGame(deviceMode, diffKey, pvpMode, isBroadcast = true) {
-    this.touchMode = deviceMode === "mobile";
-    this.difficultyKey = diffKey;
-    this.difficulty = DIFFICULTIES[diffKey];
-    this.pvpMode = pvpMode;
-    this.roomPlayersDead = {};
-    this.state = "playing";
-    this.returnToModeOnAnyInput = false;
-    if (this.touchMode) this.setupJoysticks();
-    this.resetPlay();
-    if (isBroadcast) {
-      this.net.broadcast({ type: "start", diff: diffKey, mode: pvpMode ? "pvp" : "coop", custom: this.roomCustom });
-    }
-  }
-
-  resetPlay() {
-    const d = this.difficulty;
-    let startX = 200, startY = H/2;
-    this.player = new PlayerRed(startX, startY, d.playerHp, this.net.myId);
-    if (this.playerColor) this.player.color = this.playerColor;
-    this.player.score = this.marks;
-    this.player.equipped = [...this.equippedSkills];
-    this.player.pvpMode = this.pvpMode;
-    if (this.pvpMode) {
-      this.player.equipped = this.player.equipped.filter(k => {
-        if (k === "fake" || k === "help" || k === "lockon" || k === "rocket") return false;
-        if (k === "shield" && !this.roomCustom.allowShield) return false;
-        if (k === "strike" && !this.roomCustom.allowStrike) return false;
-        return true;
-      });
-    }
-    this.refreshSkillBtns();
-    this.redBullets = []; this.redStrongBullets = []; this.redRockets = [];
-    this.enemyBullets = []; this.enemyRockets = []; this.isShooting = false;
-    this.enemies = [];
-    if (!this.pvpMode) {
-      const totalStart = d.startEnemies.yellow + d.startEnemies.purple + d.startEnemies.green;
-      const spawnPoints = this.makeSpawnLayout(totalStart);
-      let i = 0;
-      for (let n = 0; n < d.startEnemies.yellow; n++) this.enemies.push(new YellowTriangle(...spawnPoints[i++], 77));
-      for (let n = 0; n < d.startEnemies.purple; n++) this.enemies.push(new PurpleTriangle(...spawnPoints[i++]));
-      for (let n = 0; n < d.startEnemies.green; n++) this.enemies.push(new GreenTriangle(...spawnPoints[i++]));
-    }
-  }
-
-  makeSpawnLayout(count) {
-    const pts = [];
-    if (!count) return pts;
-    const rightEdge = Math.max(W*0.6, W-250);
-    for (let i = 0; i < count; i++) {
-      const col = i % 3, row = Math.floor(i/3);
-      const x = rightEdge + col*30 + Math.random()*20;
-      const y = 100 + row*80 + Math.random()*40;
-      pts.push([Math.min(x, W-40), Math.min(y, H-60)]);
-    }
-    return pts;
-  }
-
-  chooseEnemyTypeToSpawn() {
-    const d = this.difficulty;
-    const alive = this.enemies.filter(e => e.isAlive);
-    const counts = {
-      yellow: alive.filter(e => e instanceof YellowTriangle).length,
-      purple: alive.filter(e => e instanceof PurpleTriangle).length,
-      green: alive.filter(e => e instanceof GreenTriangle).length,
-    };
-    const nonY = counts.purple + counts.green;
-    const pool = [];
-    if (nonY < 5) {
-      if (counts.purple < d.maxEnemies.purple) pool.push("purple");
-      if (counts.green < d.maxEnemies.green) pool.push("green");
-    }
-    const yUnlocked = d.scoreForYellow !== null && this.player.score >= d.scoreForYellow
-      && d.maxEnemies.yellow > 0 && counts.yellow < d.maxYellowsOnScreen;
-    if (yUnlocked) pool.push("yellow");
-    if (!pool.length) return null;
-    return pool[Math.floor(Math.random() * pool.length)];
-  }
-
-  spawnRandomEnemy() {
-    const type = this.chooseEnemyTypeToSpawn();
-    if (!type) return null;
-    let x, y, attempts = 0;
-    do {
-      const side = Math.floor(Math.random()*4);
-      if (side === 0) { x = 50+Math.random()*(W-100); y = 30; }
-      else if (side === 1) { x = 50+Math.random()*(W-100); y = H-30; }
-      else if (side === 2) { x = 30; y = 50+Math.random()*(H-100); }
-      else { x = W-30; y = 50+Math.random()*(H-100); }
-      attempts++;
-    } while (attempts < 30 && this.enemies.some(e => e.isAlive && Math.hypot(e.x-x, e.y-y) < (e.radius+30)));
-    if (type === "yellow") return new YellowTriangle(x, y, 77);
-    if (type === "purple") return new PurpleTriangle(x, y);
-    if (type === "green") return new GreenTriangle(x, y);
-    return null;
-  }
-
-  backToRoom() {
-    this.net.broadcast({ type: "back_to_room" });
-    this.state = "lobby-room";
-    this.player = null; this.enemies = [];
-    this.redBullets = []; this.redStrongBullets = []; this.redRockets = [];
-    this.enemyBullets = []; this.enemyRockets = [];
-    this.pvpMode = false; this.roomPlayersDead = {};
-  }
-
-  onPointerDown(id, x, y) {
-    if (this.state !== "playing") {
-      for (const b of this.buttons) {
-        if (x >= b.x && x <= b.x+b.w && y >= b.y && y <= b.y+b.h) { b.action(); return; }
-      }
-      return;
-    }
-    if (this.returnToModeOnAnyInput) {
-      this.returnToModeOnAnyInput = false;
-      this.marks = this.player.score;
-      this.state = "difficulty";
-      return;
-    }
-    if (this.player && this.player.lockonSelecting) {
-      this.player.lockonPath.push({ x, y, r: 80 });
-      setTimeout(() => { if (this.player && this.player.lockonSelecting) this.player.commitLockon(); }, 400);
-      return;
-    }
-    if (!this.touchMode) {
-      if (id === "mouse" && this.player.isAlive) {
-          if (this.player.rocketAiming) {
-              this.player.rocketAimStart = [this.player.x, this.player.y];
-              this.player.rocketAimEnd = [x, y];
-          } else {
-              this.isShooting = true;
-          }
-      }
-      return;
-    }
-    for (const [skillKey, btn] of Object.entries(this.skillBtns)) {
-      if (Math.hypot(x-btn.cx, y-btn.cy) < this.skillR) {
-        this.touches.set(id, skillKey);
-        if (skillKey === "shield") this.player.activateShield();
-        else if (skillKey === "strike") this.player.tryArmStrike();
-        else if (skillKey === "lockon") this.player.activateLockon();
-        else if (skillKey === "fake") this.player.activateFake();
-        else if (skillKey === "help") this.player.activateHelp();
-        return;
-      }
-    }
-    if (Math.hypot(x-this.rocketBtn.cx, y-this.rocketBtn.cy) < this.skillR) {
-      this.touches.set(id, "rocket");
-      if (this.player.isAlive) this.player.startRocketAim();
-      return;
-    }
-    if (Math.hypot(x-this.powerBtn.cx, y-this.powerBtn.cy) < this.skillR) {
-      this.touches.set(id, "power");
-      if (this.player.isAlive) {
-        if (this.rightFiring) this.powerShotPending = true;
-        else {
-          const sb = this.player.fireStrongBullet(this.enemies);
-          if (sb) { this.redStrongBullets.push(sb); this.net.broadcast({ type:"bullet", ownerId:this.net.myId, x:sb.x, y:sb.y, dx:sb.dx, dy:sb.dy, radius:sb.radius, damage:2 }); }
-        }
-      }
-      return;
-    }
-    if (Math.hypot(x-this.lJoy.cx, y-this.lJoy.cy) < this.lJoy.r*1.6) {
-      this.touches.set(id, "ljoy"); this.lJoy.active = true; this.updateLJoy(x, y); return;
-    }
-    if (Math.hypot(x-this.rJoy.cx, y-this.rJoy.cy) < this.rJoy.r*1.6) {
-      this.touches.set(id, "rjoy"); this.rJoy.active = true; this.rightFiring = true; this.updateRJoy(x, y); return;
-    }
-    if (x > W/2) { this.touches.set(id, "rjoy"); this.rJoy.active = true; this.rightFiring = true; this.updateRJoy(x, y); }
-    else { this.touches.set(id, "ljoy"); this.lJoy.active = true; this.updateLJoy(x, y); }
-  }
-  onPointerMove(id, x, y) {
-    if (this.state !== "playing") return;
-    if (!this.touchMode) { 
-        if (id === "mouse") {
-            this.mousePos = [x, y];
-            if (this.player && this.player.rocketAiming) {
-                this.player.rocketAimEnd = [x, y];
-            }
-        }
-        return; 
-    }
-    const t = this.touches.get(id);
-    if (t === "ljoy") this.updateLJoy(x, y);
-    else if (t === "rjoy") this.updateRJoy(x, y);
-    else if (t === "rocket" && this.player && this.player.rocketAiming) {
-        this.player.rocketAimEnd = [x, y];
-    }
-  }
-  onPointerUp(id) {
-    if (this.state !== "playing") return;
-    if (!this.touchMode) { 
-        if (id === "mouse") { 
-            this.isShooting = false; 
-            if (this.player && this.player.rocketAiming) {
-                this.redRockets.push(...this.player.releaseRockets(this.enemies));
-            }
-        } 
-        return; 
-    }
-    const t = this.touches.get(id);
-    if (t === "ljoy") { this.lJoy.active = false; this.leftMoveDir = [0,0]; this.lJoy.kx = this.lJoy.cx; this.lJoy.ky = this.lJoy.cy; }
-    else if (t === "rjoy") {
-      this.rJoy.active = false; this.rightFiring = false;
-      this.rJoy.kx = this.rJoy.cx; this.rJoy.ky = this.rJoy.cy;
-      if (this.player.strikePending) this.player.beginStrike(this.rightAimAngle);
-      if (this.powerShotPending && this.player.isAlive) {
-        this.powerShotPending = false;
-        const sb = this.player.fireStrongBullet(this.enemies);
-        if (sb) { this.redStrongBullets.push(sb); this.net.broadcast({ type:"bullet", ownerId:this.net.myId, x:sb.x, y:sb.y, dx:sb.dx, dy:sb.dy, radius:sb.radius, damage:2 }); }
-      }
-    } else if (t === "rocket" && this.player && this.player.rocketAiming) {
-        this.redRockets.push(...this.player.releaseRockets(this.enemies));
-    }
-    this.touches.delete(id);
-  }
-  updateLJoy(x, y) {
-    let dx = x - this.lJoy.cx, dy = y - this.lJoy.cy;
-    const d = Math.hypot(dx, dy);
-    if (d > this.lJoy.r) { dx = dx/d*this.lJoy.r; dy = dy/d*this.lJoy.r; }
-    this.lJoy.kx = this.lJoy.cx + dx; this.lJoy.ky = this.lJoy.cy + dy;
-    const nd = Math.hypot(dx, dy);
-    this.leftMoveDir = nd > 5 ? [dx/nd, dy/nd] : [0,0];
-  }
-  updateRJoy(x, y) {
-    let dx = x - this.rJoy.cx, dy = y - this.rJoy.cy;
-    const d = Math.hypot(dx, dy);
-    if (d > this.rJoy.r) { dx = dx/d*this.rJoy.r; dy = dy/d*this.rJoy.r; }
-    this.rJoy.kx = this.rJoy.cx + dx; this.rJoy.ky = this.rJoy.cy + dy;
-    if (d > 5) this.rightAimAngle = Math.atan2(dy, dx);
-  }
-  onKey(k, isDown) {
-    k = k.toLowerCase();
-    this.keys[k] = isDown;
-    if (isDown && this.returnToModeOnAnyInput) {
-      this.returnToModeOnAnyInput = false;
-      this.marks = this.player.score;
-      this.state = "difficulty";
-      return;
-    }
-    if (!isDown || this.state !== "playing" || !this.player || !this.player.isAlive) return;
-    if (this.touchMode) return;
-    if (k === "c") {
-      const sb = this.player.fireStrongBullet(this.enemies);
-      if (sb) { this.redStrongBullets.push(sb); this.net.broadcast({ type:"bullet", ownerId:this.net.myId, x:sb.x, y:sb.y, dx:sb.dx, dy:sb.dy, radius:sb.radius, damage:2 }); }
-    } else if (k === "e") {
-        if (!this.player.rocketAiming) this.player.startRocketAim();
-    }
-    else if (k === "q") this.player.activateShield();
-    else if (k === "f") { this.player.tryArmStrike(); if (this.player.strikePending) this.player.beginStrike(this.player.angle); }
-    else if (k === "r") {
-      this.player.activateLockon();
-      if (this.player.lockonSelecting) {
-        this.player.lockonPath.push({ x: this.mousePos[0], y: this.mousePos[1], r: 80 });
-        this.player.commitLockon();
-      }
-    } else if (k === "g") this.player.activateFake();
-    else if (k === "h") this.player.activateHelp();
-    else if (k === " ") this.player.triggerDash();
-  }
-  onKeyUp(k) {
-      k = k.toLowerCase();
-      if (this.state === "playing" && !this.touchMode && this.player && k === "e") {
-          if (this.player.rocketAiming) {
-              this.redRockets.push(...this.player.releaseRockets(this.enemies));
-          }
-      }
-  }
-
-  update() {
-    if (this.state !== "playing" || !this.player) return;
-    const aimAngle = this.touchMode ? this.rightAimAngle :
-      Math.atan2(this.mousePos[1]-this.player.y, this.mousePos[0]-this.player.x);
-    const t = now();
-    this.player.updateLockon();
-    if (!this.player.isStriking && !this.player.rocketAiming) {
-      const firing = (!this.touchMode && this.isShooting) || (this.touchMode && this.rightFiring);
-      if (firing && this.player.isAlive && t - this.lastAutoShootTime >= this.autoShootInterval) {
-        this.lastAutoShootTime = t;
-        const bullet = new Bullet(this.player.x, this.player.y, aimAngle, 12, 5, "#00fff5");
-        bullet.ownerId = this.net.myId;
-        if (this.pvpMode) bullet.damageMult = 0.2;
-        this.redBullets.push(bullet);
-        this.net.broadcast({ type:"bullet", ownerId:this.net.myId, x:bullet.x, y:bullet.y, dx:bullet.dx, dy:bullet.dy, radius:bullet.radius, damage:bullet.damageMult });
-      }
-    }
-    let dx = 0, dy = 0;
-    if (this.touchMode) [dx, dy] = this.leftMoveDir;
-    else {
-      if (this.keys["w"] || this.keys["arrowup"]) dy -= 1;
-      if (this.keys["s"] || this.keys["arrowdown"]) dy += 1;
-      if (this.keys["a"] || this.keys["arrowleft"]) dx -= 1;
-      if (this.keys["d"] || this.keys["arrowright"]) dx += 1;
-    }
-    if (dx || dy) { const n = Math.hypot(dx, dy); this.player.move(dx/n, dy/n, aimAngle); }
-    else this.player.move(0, 0, aimAngle);
-    this.player.updateStrike();
-    this.player.updateFake();
-
-    if (t - this.lastSyncTime > 0.05) { this.lastSyncTime = t; this.syncState(); }
-
-    if (!this.pvpMode) {
-      if (this.player.helpActive) {
-        if (t - this.player.helpStart >= this.player.helpDuration) {
-          this.player.helpActive = false; this.player.helpLastUsed = t; this.player.helpers = [];
-        } else {
-          let allDead = true;
-          for (const h of this.player.helpers) { h.update(this.player, this.enemies, this.redBullets, this.redRockets); if (h.isAlive) allDead = false; }
-          if (allDead) { this.player.helpActive = false; this.player.helpLastUsed = t; this.player.helpers = []; }
-        }
-      }
-      if (this.player.isStriking) {
-        const sr = this.player.radius * 1.5;
-        for (const e of this.enemies) if (e.isAlive && Math.hypot(this.player.x-e.x, this.player.y-e.y) < e.radius+sr) e.takeDamage(99);
-      }
-      const yellows = this.enemies.filter(e => e instanceof YellowTriangle && e.isAlive);
-      const yShoot = yellows.slice(0, 5);
-      for (const y of yellows) y.canShoot = yShoot.includes(y);
-      for (const y of yellows) {
-        const ang = Math.atan2(y.y-this.player.y, y.x-this.player.x);
-        let diff = ang - aimAngle;
-        while (diff > Math.PI) diff -= Math.PI*2;
-        while (diff < -Math.PI) diff += Math.PI*2;
-        y.beingAimedAt = Math.abs(diff) < 0.18;
-      }
-      const newEnemies = [];
-      const allTargets = [this.player, ...(this.player.helpActive ? this.player.helpers : [])];
-      for (const e of this.enemies) {
-        if (e instanceof YellowTriangle) e.update(this.player, this.enemyBullets, allTargets);
-        else if (e instanceof GreenTriangle) e.update(this.player, this.enemyBullets, allTargets);
-        else e.update(this.player, this.enemyBullets, allTargets);
-        if (e instanceof YellowTriangle && e.isAlive) {
-          for (const sb of this.redStrongBullets) if (sb.active && Math.hypot(sb.x-e.x, sb.y-e.y) < 200) { e.tryDodge(sb.x, sb.y); break; }
-          if (!e.isDodging) for (const r of this.redRockets) if (r.active && Math.hypot(r.x-e.x, r.y-e.y) < 140) { e.tryDodge(r.x, r.y); break; }
-        }
-        if (e.isAlive) newEnemies.push(e);
-        else { this.player.score += 100; this.player.onKill(); const resp = this.spawnRandomEnemy(); if (resp) newEnemies.push(resp); }
-      }
-      this.enemies = newEnemies;
-      if (this.player.fakeActive && this.player.fakeMode === "follow") {
-        if (t - (this.player.lastFakeOrbShot || 0) > 0.3) {
-          this.player.lastFakeOrbShot = t;
-          const rr = this.player.radius + 20;
-          for (let i = 0; i < 2; i++) {
-            const a = this.player.fakeOrbsAngle + i*Math.PI;
-            const ox = this.player.x + Math.cos(a)*rr, oy = this.player.y + Math.sin(a)*rr;
-            const b = new Bullet(ox, oy, aimAngle, 11, 4, "#c77dff", false);
-            b.fromHelper = true; b.damageMult = 0.1;
-            this.redBullets.push(b);
-          }
-        }
-      }
-    }
-
-    for (const b of this.redBullets) b.update();
-    for (const b of this.redStrongBullets) b.update();
-    for (const r of this.redRockets) r.update();
-    for (const b of this.enemyBullets) b.update();
-    for (const r of this.enemyRockets) r.update();
-
-    if (this.pvpMode) {
-      for (const id in this.remotePlayers) {
-        const rp = this.remotePlayers[id];
-        if (!rp || rp.hp <= 0) continue;
-        for (const b of this.redBullets) {
-          if (b.active && Math.hypot(b.x-rp.x, b.y-rp.y) < 18 + b.radius) { b.active = false; this.net.sendTo(id, { type:"hit", damage:0.2 }); }
-        }
-        for (const sb of this.redStrongBullets) {
-          if (sb.active && Math.hypot(sb.x-rp.x, sb.y-rp.y) < 18 + sb.radius) { this.net.sendTo(id, { type:"hit", damage:3 }); }
-        }
-      }
-      if (this.player.isStriking && (!this._lastCrashHit || t - this._lastCrashHit > 0.3)) {
-        for (const id in this.remotePlayers) {
-          const rp = this.remotePlayers[id];
-          if (rp && Math.hypot(this.player.x-rp.x, this.player.y-rp.y) < this.player.radius + 18) {
-            this.net.sendTo(id, { type:"hit", damage:5 }); this._lastCrashHit = t;
-          }
-        }
+  update(enemies, projectiles, dt_angle){
+    if (this.mode==="orbit"){
+      this.angle += dt_angle;
+      this.x = this.player.x + Math.cos(this.angle)*this.orbit_radius;
+      this.y = this.player.y + Math.sin(this.angle)*this.orbit_radius;
+      this.shoot_timer++;
+      if (this.shoot_timer>60 && enemies.length){
+        this.shoot_timer=0;
+        let nearest=enemies[0], nd=Infinity;
+        for (const e of enemies){ const dd=dist(e,this); if (dd<nd){nd=dd; nearest=e;} }
+        const ex=nearest.x-this.x, ey=nearest.y-this.y;
+        const el=Math.hypot(ex,ey);
+        if (el>0) projectiles.push(new Projectile(
+          this.x,this.y,ex/el,ey/el,15,PURPLE,10,"player"));
       }
     } else {
-      for (const b of this.redBullets) {
-        if (!b.active) continue;
-        for (const e of this.enemies) {
-          if (e.isAlive && Math.hypot(b.x-e.x, b.y-e.y) < e.radius+b.radius) {
-            const dmg = (b.lockOnTarget === e ? b.damageMult : 1) * (b.fromHelper ? 0.05 : 1);
-            e.takeDamage(dmg); if (!b.piercing) b.active = false; break;
-          }
+      if (enemies.length){
+        let nearest=enemies[0], nd=Infinity;
+        for (const e of enemies){ const dd=dist(e,this); if (dd<nd){nd=dd; nearest=e;} }
+        const ex=nearest.x-this.x, ey=nearest.y-this.y;
+        const el=Math.hypot(ex,ey);
+        if (el>2){ this.x += (ex/el)*4; this.y += (ey/el)*4; }
+        this.shoot_timer++;
+        if (this.shoot_timer>30){
+          this.shoot_timer=0;
+          if (el>0) projectiles.push(new Projectile(
+            this.x,this.y,ex/el,ey/el,15,PURPLE,11,"player"));
         }
-      }
-      for (const sb of this.redStrongBullets) {
-        if (!sb.active) continue;
-        for (const e of this.enemies) {
-          if (e.isAlive && Math.hypot(sb.x-e.x, sb.y-e.y) < e.radius+sb.radius) {
-            const dmg = sb.lockOnTarget === e ? 99*sb.damageMult : 99;
-            e.takeDamage(sb.fromHelper ? dmg*0.2 : dmg);
-          }
-        }
-      }
-      for (const r of this.redRockets) {
-        if (!r.active) continue;
-        for (const e of this.enemies) {
-          if (e.isAlive && Math.hypot(r.x-e.x, r.y-e.y) < e.radius+r.radius) { r.active = false; e.takeDamage(r.damage*2); break; }
-        }
-      }
-      if (this.player.isAlive) {
-        for (const b of this.enemyBullets) {
-          if (b.active && Math.hypot(b.x-this.player.x, b.y-this.player.y) < this.player.radius+b.radius) {
-            if (!b.piercing) b.active = false;
-            this.player.takeDamage(b.damageMult || 1);
-          }
-        }
-        for (const r of this.enemyRockets) {
-          if (r.active && Math.hypot(r.x-this.player.x, r.y-this.player.y) < this.player.radius+r.radius) { r.active = false; this.player.takeDamage(1); }
-        }
-      }
-    }
-
-    this.redBullets = this.redBullets.filter(b => b.active);
-    this.redStrongBullets = this.redStrongBullets.filter(b => b.active);
-    this.redRockets = this.redRockets.filter(r => r.active);
-    this.enemyBullets = this.enemyBullets.filter(b => b.active);
-    this.enemyRockets = this.enemyRockets.filter(r => r.active);
-    if (!this.player.isAlive && !this.returnToModeOnAnyInput) {
-      this.marks = this.player.score; this.returnToModeOnAnyInput = true;
-      if (this.pvpMode && this.net.peer) {
-        this.net.broadcast({ type: "dead" });
-        setTimeout(() => { if (this.pvpMode) this.backToRoom(); }, 1500);
       }
     }
   }
+  draw(g){
+    g.fillStyle=rgb(this.color);
+    g.beginPath(); g.arc(this.x,this.y,this.radius,0,Math.PI*2); g.fill();
+    g.strokeStyle="white"; g.lineWidth=2; g.stroke();
+  }
+}
 
-  draw() {
-    ctx.clearRect(0, 0, W, H);
-    ctx.fillStyle = "#0b0c10"; ctx.fillRect(0, 0, W, H);
-    if (this.state === "device") return this.drawDeviceSelect();
-    if (this.state === "lobby") return this.drawLobby();
-    if (this.state === "lobby-room") return this.drawLobbyRoom();
-    if (this.state === "control") return this.drawControlSelect();
-    if (this.state === "difficulty") return this.drawDifficultySelect();
-    if (this.state === "shop") return this.drawShop();
-    if (this.state === "settings") return this.drawSettings();
-
-    // ===== PLAYING =====
-    if (this.player.lockonSelecting) { /* ... existing overlay ... */ }
-    const t = now();
-    
-    if (this.player.rocketAiming) {
-        const dist = Math.hypot(this.player.rocketAimEnd[0]-this.player.rocketAimStart[0], this.player.rocketAimEnd[1]-this.player.rocketAimStart[1]);
-        const r = Math.max(20, dist);
-        const cx = this.player.rocketAimEnd[0], cy = this.player.rocketAimEnd[1];
-        ctx.strokeStyle = "rgba(255,0,0,0.5)"; ctx.lineWidth = 2;
-        ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI*2); ctx.stroke();
-        ctx.fillStyle = "rgba(0,255,0,0.2)";
-        ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI*2); ctx.fill();
-        
-        for (const e of this.enemies) {
-            if (e.isAlive && Math.hypot(e.x-cx, e.y-cy) < r + e.radius) {
-                ctx.strokeStyle = "#ff0000"; ctx.lineWidth = 3;
-                ctx.beginPath(); ctx.arc(e.x, e.y, e.radius+5, 0, Math.PI*2); ctx.stroke();
-                ctx.fillStyle = "#ff0000"; ctx.font = "bold 14px Helvetica"; ctx.textAlign = "center";
-                ctx.fillText("LOCKED", e.x, e.y - e.radius - 10);
-            }
-        }
+// ---------- PLAYER ----------
+class Player {
+  constructor(){
+    this.x=W/2; this.y=H/2; this.radius=16;
+    this.hp=100; this.max_hp=100; this.speed=4;
+    this.coins=0;
+    this.owned_skills=[]; this.equipped=[];
+    this.cooldowns={};
+    this.fake_timer=0; this.fake_orbs=[];
+    this.allies=[];
+    this.ally_skill_reloading=false; this.ally_reload_timer=0;
+  }
+  update_cooldowns(){
+    for (const k in this.cooldowns){
+      this.cooldowns[k]--;
+      if (this.cooldowns[k]<=0) delete this.cooldowns[k];
     }
-
-    for (const c of this.player.lockonCircles) {
-      const remain = c.expire - t;
-      if (remain > 0) {
-        ctx.strokeStyle = `rgba(0,255,245,${Math.min(1, remain/2)})`; ctx.lineWidth = 2; ctx.setLineDash([5, 5]);
-        ctx.beginPath(); ctx.arc(c.x, c.y, c.r, 0, Math.PI*2); ctx.stroke(); ctx.setLineDash([]);
-      }
+    if (this.fake_timer>0){
+      this.fake_timer--;
+      if (this.fake_timer===0) this.fake_orbs=[];
     }
-    for (const e of this.player.lockonLocked) {
-      if (e.isAlive) { ctx.strokeStyle = "#00fff5"; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(e.x, e.y, e.radius+8, 0, Math.PI*2); ctx.stroke(); }
-    }
-    if (this.player.isStriking) {
-      for (const tr of this.player.strikeTrail) { ctx.globalAlpha = Math.max(0, tr.life/0.25)*0.7; drawTri(tr.x, tr.y, this.player.radius, tr.a, "#ffffff"); }
-      ctx.globalAlpha = 1;
-    }
-    for (const h of this.player.helpers) h.draw();
-    for (const id in this.remotePlayers) {
-      const rp = this.remotePlayers[id];
-      if (rp && rp.x !== undefined) {
-        drawTri(rp.x, rp.y, 18, rp.angle || 0, rp.color || "#ff8fa3");
-        drawHpBar(rp.x, rp.y, rp.hp || 20, rp.maxHp || 20, "#06d6a0");
-        ctx.fillStyle = "#ffffff"; ctx.font = "10px Helvetica"; ctx.textAlign = "center";
-        ctx.fillText(rp.name || "P2", rp.x, rp.y - 40); ctx.textAlign = "left";
-      }
-    }
-    if (this.player.isAlive) {
-      let color = this.player.color;
-      if (this.player.isStriking) color = "#ffffff";
-      else if (now() < this.player.dashEndTime) color = "#ff8fa3";
-      else if (this.player.shieldHp > 0) color = "#06d6a0";
-      if (this.player.shieldHp > 0) { ctx.strokeStyle = "#06d6a0"; ctx.lineWidth = 3; ctx.beginPath(); ctx.arc(this.player.x, this.player.y, this.player.radius+6, 0, Math.PI*2); ctx.stroke(); }
-      drawTri(this.player.x, this.player.y, this.player.radius, this.player.angle, color);
-      drawHpBar(this.player.x, this.player.y, this.player.hp, this.player.maxHp, "#06d6a0");
-      if (this.player.strikePending) {
-        const ex = this.player.x + Math.cos(this.rightAimAngle)*300;
-        const ey = this.player.y + Math.sin(this.rightAimAngle)*300;
-        ctx.strokeStyle = "#ffffff"; ctx.lineWidth = 2; ctx.setLineDash([6, 6]);
-        ctx.beginPath(); ctx.moveTo(this.player.x, this.player.y); ctx.lineTo(ex, ey); ctx.stroke(); ctx.setLineDash([]);
-      }
-    }
-    for (const e of this.enemies) if (e.isAlive) e.draw();
-    for (const b of this.redBullets) b.draw();
-    for (const b of this.redStrongBullets) b.draw();
-    for (const r of this.redRockets) r.draw();
-    for (const b of this.enemyBullets) b.draw();
-    for (const r of this.enemyRockets) r.draw();
-    if (this.touchMode) {
-      this.drawJoystick(this.lJoy, "#00fff5", "#334455");
-      this.drawJoystick(this.rJoy, "#ff2e63", "#553344");
-      if (this.rJoy.active) {
-        const ex = this.rJoy.cx + Math.cos(this.rightAimAngle)*(this.rJoy.r+20);
-        const ey = this.rJoy.cy + Math.sin(this.rightAimAngle)*(this.rJoy.r+20);
-        ctx.setLineDash([5, 5]); ctx.strokeStyle = "#ff2e63"; ctx.lineWidth = 2;
-        ctx.beginPath(); ctx.moveTo(this.rJoy.cx, this.rJoy.cy); ctx.lineTo(ex, ey); ctx.stroke(); ctx.setLineDash([]);
-      }
-    }
-    // 技能按钮
-    const rkLeft = this.player.rocketCd - (t - this.player.lastRocketTime);
-    const sbLeft = this.player.strongBulletCd - (t - this.player.lastStrongBulletTime);
-    this.drawSkillButton(this.rocketBtn, "rocket", "E", Math.max(0, rkLeft/this.player.rocketCd), this.touchesValueHas("rocket"));
-    this.drawSkillButton(this.powerBtn, "power", "C", Math.max(0, sbLeft/this.player.strongBulletCd), this.touchesValueHas("power"));
-    for (const [key, btn] of Object.entries(this.skillBtns)) {
-      let cdFrac = 0, glow = false;
-      if (key === "shield") { cdFrac = this.player.shieldHp > 0 ? 0 : Math.max(0, (this.player.shieldCd - (t-this.player.shieldLastUsed))/this.player.shieldCd); glow = this.player.shieldHp > 0; }
-      else if (key === "strike") { cdFrac = Math.max(0, (this.player.strikeCd - (t-this.player.strikeLastUsed))/this.player.strikeCd); glow = this.player.strikePending || this.player.isStriking; }
-      else if (key === "lockon") { cdFrac = Math.max(0, (this.player.lockonCd - (t-this.player.lockonLastUsed))/this.player.lockonCd); glow = this.player.lockonActive || this.player.lockonSelecting; }
-      else if (key === "fake") { cdFrac = this.player.fakeActive ? 0 : Math.max(0, (this.player.fakeCd - (t-this.player.fakeLastUsed))/this.player.fakeCd); glow = this.player.fakeActive; }
-      else if (key === "help") { cdFrac = this.player.helpActive ? 0 : Math.max(0, (this.player.helpCd - (t-this.player.helpLastUsed))/this.player.helpCd); glow = this.player.helpActive; }
-      this.drawSkillButton(btn, key, this.skillLabel(key), cdFrac, this.touchesValueHas(key), glow);
-    }
-    this.drawHud();
-    if (!this.player.isAlive) {
-      ctx.fillStyle = "rgba(0,0,0,0.6)"; ctx.fillRect(0, 0, W, H);
-      ctx.fillStyle = "#ff2e63"; ctx.font = "bold 28px Helvetica"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
-      ctx.fillText("GAME OVER", W/2, H/2-40);
-      ctx.font = "16px Helvetica"; ctx.fillStyle = "#ddd";
-      ctx.fillText(`Marks: ${this.player.score}  |  Kills: ${this.player.kills}`, W/2, H/2);
-      ctx.fillStyle = "#00fff5";
-      ctx.fillText(this.pvpMode ? "回房间中..." : "按任意键 / 点击返回", W/2, H/2+40);
-      ctx.textAlign = "left"; ctx.textBaseline = "alphabetic";
+    if (this.ally_skill_reloading){
+      this.ally_reload_timer--;
+      if (this.ally_reload_timer<=0) this.ally_skill_reloading=false;
     }
   }
-
-  // ===== 设备选择 =====
-  drawDeviceSelect() {
-    this.buttons = [];
-    ctx.textAlign = "center";
-    ctx.fillStyle = "#ff2e63"; ctx.font = "bold 34px Helvetica";
-    ctx.fillText("TRIANGLE BATTLE ARENA", W/2, 100);
-    ctx.fillStyle = "#e0e0e0"; ctx.font = "18px Helvetica";
-    ctx.fillText("Select Device Mode", W/2, 140);
-    const bw = 260, bh = 100;
-    const bx1 = W/2 - bw - 20, by = 200;
-    const bx2 = W/2 + 20;
-    this.drawBtn(bx1, by, bw, bh, "#00fff5", "📱 手机模式");
-    this.buttons.push({ x: bx1, y: by, w: bw, h: bh, action: () => {
-      this.deviceMode = "mobile"; this.touchMode = true; this.state = "lobby";
-    }});
-    this.drawBtn(bx2, by, bw, bh, "#ff2e63", "💻 电脑模式");
-    this.buttons.push({ x: bx2, y: by, w: bw, h: bh, action: () => {
-      this.deviceMode = "computer"; this.touchMode = false; this.state = "lobby";
-    }});
-    ctx.fillStyle = "#666"; ctx.font = "13px Helvetica";
-    ctx.fillText("手机：触屏双摇杆", W/2 - 130, by + 130);
-    ctx.fillText("电脑：键盘 + 鼠标", W/2 + 130, by + 130);
+  draw(g){
+    const r=this.radius;
+    const col = this.fake_timer>0 ? PURPLE : GAME_SETTINGS.player_color;
+    g.fillStyle=rgb(col);
+    g.beginPath();
+    g.moveTo(this.x, this.y-r);
+    g.lineTo(this.x-r, this.y+r);
+    g.lineTo(this.x+r, this.y+r);
+    g.closePath(); g.fill();
+    g.strokeStyle="white"; g.lineWidth=2; g.stroke();
+    if (GAME_SETTINGS.player_shape_extra){
+      g.fillStyle="white";
+      g.beginPath(); g.arc(this.x, this.y-3, 4, 0, Math.PI*2); g.fill();
+      g.strokeStyle="white"; g.lineWidth=2;
+      g.beginPath(); g.moveTo(this.x-8, this.y+8);
+      g.lineTo(this.x+8, this.y+8); g.stroke();
+    }
+    const bw=60, hr=Math.max(0,this.hp/this.max_hp);
+    g.fillStyle="black"; g.fillRect(this.x-bw/2, this.y-r-16, bw, 6);
+    g.fillStyle=rgb(GREEN); g.fillRect(this.x-bw/2, this.y-r-16, bw*hr, 6);
   }
+}
 
-  drawLobby() {
-    this.buttons = [];
-    ctx.textAlign = "center";
-    ctx.fillStyle = "#ff2e63"; ctx.font = "bold 34px Helvetica";
-    ctx.fillText("联机大厅", W/2, 80);
-    ctx.fillStyle = "#888"; ctx.font = "14px Helvetica";
-    ctx.fillText(this.deviceMode === "mobile" ? "📱 手机模式" : "💻 电脑模式", W/2, 110);
-    const bw = 260, bh = 60;
-    const bx = (W-bw)/2, by = 150;
-    this.drawBtn(bx, by, bw, bh, "#06d6a0", "创建房间");
-    this.buttons.push({ x: bx, y: by, w: bw, h: bh, action: () => this.createRoom() });
-    this.drawBtn(bx, by + 75, bw, bh, "#00fff5", "加入房间");
-    this.buttons.push({ x: bx, y: by + 75, w: bw, h: bh, action: () => {
-      const code = prompt("请输入房间号：");
-      if (code) { this.roomInput = code.trim(); this.joinRoom(); }
-    }});
-    this.drawBtn(bx, by + 150, bw, bh, "#ff9f1c", "单机模式");
-    this.buttons.push({ x: bx, y: by + 150, w: bw, h: bh, action: () => { this.state = "difficulty"; } });
-    
-    this.drawBtn(bx, by + 225, bw, bh, "#c77dff", "设置");
-    this.buttons.push({ x: bx, y: by + 225, w: bw, h: bh, action: () => { this.state = "settings"; } });
-    
-    this.drawBtn(bx, by + 300, bw, bh, "#888", "返回设备选择");
-    this.buttons.push({ x: bx, y: by + 300, w: bw, h: bh, action: () => { this.state = "device"; } });
+function skillButtonRects(player){
+  const arr=[]; const slotW=120, baseX=20, baseY=H-100;
+  player.equipped.forEach((name,i)=>{
+    arr.push({name, rect:{x:baseX+i*(slotW+10), y:baseY, w:slotW, h:70}});
+  });
+  return arr;
+}
+
+function castSkill(player, name, target, projectiles, enemies){
+  if (player.cooldowns[name]) return;
+  if (name==="Allied Robots" && player.ally_skill_reloading) return;
+  const data = SKILLS[name];
+  player.cooldowns[name] = data.cooldown;
+
+  if (name==="Fireball"){
+    const dx=target.x-player.x, dy=target.y-player.y;
+    const d=Math.hypot(dx,dy); if (d===0) return;
+    projectiles.push(new Projectile(player.x,player.y,dx/d,dy/d,
+      data.damage,data.color,data.speed));
+    SFX.fireball();
   }
-
-  drawSettings() {
-    this.buttons = [];
-    ctx.textAlign = "center";
-    ctx.fillStyle = "#ff2e63"; ctx.font = "bold 26px Helvetica";
-    ctx.fillText("设置", W/2, 50);
-    const bw = 260, bh = 60;
-    const bx = (W-bw)/2, by = 150;
-    
-    this.drawBtn(bx, by, bw, bh, "#00fff5", `游戏速度: ${this.speedMult}x`);
-    this.buttons.push({ x: bx, y: by, w: bw, h: bh, action: () => {
-      this.speedMult = this.speedMult >= 3 ? 1 : this.speedMult + 0.5;
-      window.SPEED_MULT = this.speedMult;
-    }});
-    
-    this.drawBtn(bx, by + 75, bw, bh, "#888", "返回");
-    this.buttons.push({ x: bx, y: by + 75, w: bw, h: bh, action: () => { this.state = "lobby"; } });
+  else if (name==="Strike"){
+    const tx=target.x, ty=target.y, r=data.radius;
+    for (const en of enemies){
+      if (Math.hypot(en.x-tx,en.y-ty)<r) en.hp -= data.damage;
+    }
+    const flash = new Projectile(tx,ty,0,0,0,data.color,0);
+    flash.radius=r; flash.alive=true; flash.lifetime=15; flash.is_flash=true;
+    projectiles.push(flash);
+    SFX.strike();
   }
-
-  drawLobbyRoom() {
-    this.buttons = [];
-    ctx.textAlign = "center";
-    ctx.fillStyle = "#00fff5"; ctx.font = "bold 26px Helvetica";
-    ctx.fillText("房间", W/2, 40);
-    ctx.fillStyle = "#ffd166"; ctx.font = "13px Helvetica";
-    ctx.fillText("房间号（发给朋友）", W/2, 70);
-    ctx.fillStyle = "#ffffff"; ctx.font = "bold 17px monospace";
-    ctx.fillText(this.roomCode || "", W/2, 95);
-    ctx.fillStyle = "#aaa"; ctx.font = "12px Helvetica";
-    ctx.fillText(`已连接：${Object.keys(this.net.connections).length + 1} 人`, W/2, 118);
-
-    // 自定义面板
-    const cw = Math.min(400, W - 40), ch = 240;
-    const cx = (W - cw) / 2, cy = 140;
-    ctx.fillStyle = "#15152a"; ctx.fillRect(cx, cy, cw, ch);
-    ctx.strokeStyle = "#c77dff"; ctx.lineWidth = 2; ctx.strokeRect(cx, cy, cw, ch);
-    ctx.fillStyle = "#c77dff"; ctx.font = "bold 14px Helvetica"; ctx.textAlign = "center";
-    ctx.fillText(this.net.isHost ? "房间设置（点击切换）" : "房间设置（房主控制）", cx + cw/2, cy + 22);
-
-    const opts = [
-      { key: "allowShield", label: "护盾 Shield" },
-      { key: "allowStrike", label: "冲撞 Strike" },
-      { key: "allowLockon", label: "锁定 Lockon", pvpBlock: true },
-      { key: "allowRocket", label: "火箭 Rocket", pvpBlock: true },
-      { key: "allowFake", label: "假影 Fake", pvpBlock: true },
-      { key: "allowHelp", label: "助手 Help", pvpBlock: true },
+  else if (name==="Fake"){
+    player.fake_timer = data.duration;
+    player.fake_orbs = [
+      new FakeOrb(player,"orbit",0),
+      new FakeOrb(player,"chase",0)
     ];
-    const colW = (cw - 30) / 2;
-    ctx.textAlign = "left";
-    opts.forEach((opt, i) => {
-      const col = i % 2;
-      const row = Math.floor(i / 2);
-      const ox = cx + 15 + col * colW;
-      const oy = cy + 45 + row * 32;
-      const on = this.roomCustom[opt.key];
-      ctx.fillStyle = on ? "#06d6a0" : "#444";
-      ctx.fillRect(ox, oy - 12, 16, 16);
-      if (on) {
-        ctx.strokeStyle = "#fff"; ctx.lineWidth = 2;
-        ctx.beginPath(); ctx.moveTo(ox + 2, oy - 6); ctx.lineTo(ox + 7, oy - 1); ctx.lineTo(ox + 14, oy - 12); ctx.stroke();
-      }
-      ctx.fillStyle = opt.pvpBlock ? "#ff9f1c" : "#ddd"; ctx.font = "11px Helvetica";
-      ctx.fillText(opt.label + (opt.pvpBlock ? " (PVP禁)" : ""), ox + 22, oy);
-      if (this.net.isHost) {
-        this.buttons.push({ x: ox, y: oy - 14, w: colW - 10, h: 20, action: () => {
-          this.roomCustom[opt.key] = !this.roomCustom[opt.key];
-          this.net.broadcast({ type: "custom", custom: this.roomCustom });
-        }});
-      }
-    });
-    
-    // Mode selection
-    let my = cy + 150;
-    ctx.fillStyle = "#c77dff"; ctx.font = "bold 14px Helvetica"; ctx.textAlign = "center";
-    ctx.fillText("模式", cx + cw/2, my);
-    my += 20;
-    const b1 = cx + 30, b2 = cx + cw/2 + 10, bw2 = cw/2 - 40;
-    this.drawBtn(b1, my, bw2, 30, this.roomCustom.mode==="pvp"?"#ff2e63":"#444", "PVP");
-    if (this.net.isHost) this.buttons.push({ x: b1, y: my, w: bw2, h: 30, action: () => {
-        this.roomCustom.mode = "pvp"; this.net.broadcast({ type: "custom", custom: this.roomCustom });
-    }});
-    this.drawBtn(b2, my, bw2, 30, this.roomCustom.mode==="helper"?"#06d6a0":"#444", "Helper");
-    if (this.net.isHost) this.buttons.push({ x: b2, y: my, w: bw2, h: 30, action: () => {
-        this.roomCustom.mode = "helper"; this.net.broadcast({ type: "custom", custom: this.roomCustom });
-    }});
-    
-    ctx.textAlign = "center";
+    SFX.fake();
+  }
+  else if (name==="Allied Robots"){
+    player.allies = [
+      new AllyRobot(Math.PI/2), new AllyRobot(-Math.PI/2)
+    ];
+    for (const a of player.allies){ a.max_hp=player.max_hp; a.hp=player.max_hp; }
+    SFX.robots();
+  }
+}
 
-    const bw = 240, bh = 48;
-    const bx = (W-bw)/2;
-    let by = cy + ch + 15;
-    if (this.net.isHost) {
-      this.drawBtn(bx, by, bw, bh, "#06d6a0", "开始游戏");
-      this.buttons.push({ x: bx, y: by, w: bw, h: bh, action: () => {
-          // Assign random colors
-          const colors = ["#ff2e63", "#06d6a0", "#ffd166", "#00fff5", "#c77dff", "#ff9f1c", "#ffffff"];
-          const ids = [this.net.myId, ...Object.keys(this.net.connections)];
-          for(let i=0; i<ids.length; i++) {
-              const col = colors[i % colors.length];
-              if (ids[i] === this.net.myId) {
-                  this.playerColor = col;
-              } else {
-                  this.net.sendTo(ids[i], { type: "assign_color", color: col });
-              }
-          }
-          if (this.roomCustom.mode === "pvp") {
-              this.startGame(this.deviceMode, "master", true);
-          } else {
-              this.startGame(this.deviceMode, "battlers", false);
-          }
-      }});
-      by += 55;
-    } else {
-      ctx.fillStyle = "#888"; ctx.font = "13px Helvetica";
-      ctx.fillText("等待房主开始...", W/2, by + 25);
-      by += 55;
+function handleTouchInput(player, projectiles, enemies){
+  if (GAME_SETTINGS.mode !== "touch") return;
+  for (const {name,rect} of skillButtonRects(player)){
+    if (pointer.x>=rect.x && pointer.x<=rect.x+rect.w &&
+        pointer.y>=rect.y && pointer.y<=rect.y+rect.h){
+      castSkill(player, name, {x:pointer.x, y:pointer.y}, projectiles, enemies);
     }
-    this.drawBtn(bx, by, bw, bh, "#888", "离开房间");
-    this.buttons.push({ x: bx, y: by, w: bw, h: bh, action: () => {
-      this.net.close(); this.remotePlayers = {}; this.state = "lobby";
-    }});
   }
-
-  drawDifficultySelect() {
-    this.buttons = [];
-    ctx.textAlign = "center";
-    ctx.fillStyle = "#00fff5"; ctx.font = "bold 26px Helvetica";
-    ctx.fillText("选择难度", W/2, 50);
-    ctx.fillStyle = "#888"; ctx.font = "12px Helvetica";
-    ctx.fillText(`分数: ${this.marks}`, W/2, 72);
-    const keys = ["news", "battlers", "master", "hell"];
-    const gap = 12;
-    const marginX = Math.max(10, W*0.02);
-    const usable = W - marginX*2 - gap*3;
-    const bw = Math.min(200, usable/4);
-    const bh = Math.min(180, H*0.35);
-    const totalW = bw*4 + gap*3;
-    const startX = (W-totalW)/2;
-    const startY = Math.min(H*0.18, 100);
-    keys.forEach((key, idx) => {
-      const d = DIFFICULTIES[key];
-      const x = startX + idx*(bw+gap);
-      ctx.fillStyle = "#15152a"; ctx.fillRect(x, startY, bw, bh);
-      ctx.strokeStyle = d.color; ctx.lineWidth = 3; ctx.strokeRect(x, startY, bw, bh);
-      ctx.fillStyle = d.color; ctx.font = "bold 18px Helvetica"; ctx.textAlign = "center";
-      ctx.fillText(d.name, x+bw/2, startY+35);
-      ctx.textAlign = "left";
-      this.buttons.push({ x, y: startY, w: bw, h: bh, action: () => this.startGame(this.deviceMode, key, false) });
-    });
-    this.drawBtn((W-160)/2, startY + bh + 20, 160, 45, "#c77dff", "🛒 商店");
-    this.buttons.push({ x: (W-160)/2, y: startY + bh + 20, w: 160, h: 45, action: () => { this.state = "shop"; } });
-    this.drawBtn((W-160)/2, startY + bh + 75, 160, 45, "#888", "返回");
-    this.buttons.push({ x: (W-160)/2, y: startY + bh + 75, w: 160, h: 45, action: () => { this.state = "lobby"; } });
+}
+function handleSkillInput(player, e, projectiles, enemies){
+  if (GAME_SETTINGS.mode==="pc" && e.type==="keydown"){
+    for (const name of player.equipped){
+      if (GAME_SETTINGS.keybinds[name] === e.code){
+        castSkill(player, name, {x:pointer.x,y:pointer.y}, projectiles, enemies);
+      }
+    }
   }
+}
+function prettyKeyName(code){
+  if (!code) return "?";
+  return code.replace("Digit","").replace("Key","").replace("Arrow","");
+}
 
-  drawShop() {
-    this.buttons = [];
-    ctx.textAlign = "center";
-    ctx.fillStyle = "#c77dff"; ctx.font = "bold 26px Helvetica";
-    ctx.fillText("商店", W/2, 40);
-    ctx.fillStyle = "#aaa"; ctx.font = "12px Helvetica";
-    ctx.fillText(`分数: ${this.marks}  |  已装备: ${this.equippedSkills.length}/${MAX_EQUIPPED}`, W/2, 62);
-    const keys = ["shield", "strike", "lockon", "fake", "help"];
-    const gap = 10;
-    const marginX = Math.max(10, W*0.02);
-    const usable = W - marginX*2 - gap*4;
-    const bw = Math.min(150, usable/5);
-    const bh = Math.min(220, H*0.42);
-    const totalW = bw*5 + gap*4;
-    const startX = (W-totalW)/2;
-    const startY = Math.min(H*0.18, 90);
-    keys.forEach((key, idx) => {
-      const s = SKILLS[key];
-      const x = startX + idx*(bw+gap);
-      const owned = this.ownedSkills[key];
-      const equipped = this.equippedSkills.includes(key);
-      const canAfford = this.marks >= s.cost;
-      ctx.fillStyle = equipped ? "#1a3a2a" : (owned ? "#1a2a3a" : "#15152a");
-      ctx.fillRect(x, startY, bw, bh);
-      ctx.strokeStyle = equipped ? "#06d6a0" : (owned ? "#00fff5" : "#c77dff");
-      ctx.lineWidth = 3; ctx.strokeRect(x, startY, bw, bh);
-      this.drawSkillIcon(x+bw/2, startY+60, 30, key);
-      ctx.fillStyle = "#c77dff"; ctx.font = "bold 14px Helvetica"; ctx.textAlign = "center";
-      ctx.fillText(s.name, x+bw/2, startY+bh-70);
-      ctx.textAlign = "left";
-      if (owned) {
-        if (equipped) {
-          ctx.fillStyle = "#06d6a0"; ctx.font = "bold 11px Helvetica"; ctx.textAlign = "center";
-          ctx.fillText("✓ 已装备", x+bw/2, startY+bh-45);
-          ctx.textAlign = "left";
-          this.buttons.push({ x, y: startY, w: bw, h: bh, action: () => {
-            this.equippedSkills = this.equippedSkills.filter(k => k !== key);
-            this.refreshSkillBtns();
-          }});
-        } else {
-          ctx.fillStyle = "#00fff5"; ctx.font = "bold 11px Helvetica"; ctx.textAlign = "center";
-          ctx.fillText("点击装备", x+bw/2, startY+bh-45);
-          ctx.textAlign = "left";
-          this.buttons.push({ x, y: startY, w: bw, h: bh, action: () => {
-            if (this.equippedSkills.length >= MAX_EQUIPPED) return;
-            this.equippedSkills.push(key);
-            this.refreshSkillBtns();
-          }});
+let state = "menu";
+let currentPlayer = null;
+let projectiles = [], enemies = [];
+let wave = 0, spawnTimer = 0, attackLimit = {};
+let trainingStage = 0, trainingMessages = [];
+let selectingSkill = null, settingsColorIdx = 0;
+let shopPlayer = null;
+
+function handleTap(x,y){
+  unlockAudio();
+  if (state==="menu"){
+    const btns = menuButtonRects();
+    for (const b of btns){
+      if (x>=b.x && x<=b.x+b.w && y>=b.y && y<=b.y+b.h){
+        SFX.uiClick(); b.action(); return;
+      }
+    }
+  }
+  else if (state==="training"){
+    if (x>=W/2-100 && x<=W/2+100 && y>=H-70 && y<=H-30){
+      SFX.uiClick(); advanceTraining(); return;
+    }
+    handleTouchInput(currentPlayer, projectiles, enemies);
+  }
+  else if (state==="battle"){
+    handleTouchInput(currentPlayer, projectiles, enemies);
+  }
+  else if (state==="shop"){
+    const names = Object.keys(SKILLS);
+    for (let i=0;i<names.length;i++){
+      const y0 = 120 + i*100;
+      if (x>=150 && x<=650 && y>=y0 && y<=y0+80){
+        SFX.uiClick(); buySkill(names[i]); return;
+      }
+    }
+    if (y>=H-60){ SFX.uiClick(); state="menu"; }
+  }
+  else if (state==="loadout"){
+    const rows = currentPlayer.owned_skills.length;
+    for (let i=0;i<rows;i++){
+      const y0 = 180 + i*60;
+      if (x>=80 && x<=480 && y>=y0 && y<=y0+50){
+        const name = currentPlayer.owned_skills[i];
+        if (!currentPlayer.equipped.includes(name))
+          currentPlayer.equipped.push(name);
+        SFX.uiClick(); return;
+      }
+    }
+    if (x>=80 && x<=280 && y>=H-80 && y<=H-40 && currentPlayer.equipped.length){
+      currentPlayer.equipped.pop(); SFX.uiClick(); return;
+    }
+    if (x>=W-160 && y>=H-60){ SFX.uiClick(); state="menu"; }
+  }
+  else if (state==="settings"){
+    if (x>=80 && x<=340 && y>=140 && y<=190){
+      GAME_SETTINGS.mode = GAME_SETTINGS.mode==="pc" ? "touch" : "pc";
+      SFX.uiClick(); return;
+    }
+    if (x>=80 && x<=340 && y>=210 && y<=250){
+      settingsColorIdx = (settingsColorIdx+1) % PLAYER_COLORS.length;
+      GAME_SETTINGS.player_color = PLAYER_COLORS[settingsColorIdx];
+      SFX.uiClick(); return;
+    }
+    if (x>=80 && x<=340 && y>=270 && y<=310){
+      GAME_SETTINGS.player_shape_extra = !GAME_SETTINGS.player_shape_extra;
+      SFX.uiClick(); return;
+    }
+    // voice toggle
+    if (x>=W-220 && x<=W-40 && y>=140 && y<=190){
+      GAME_SETTINGS.voice_enabled = !GAME_SETTINGS.voice_enabled;
+      AUDIO.enabled = GAME_SETTINGS.voice_enabled;
+      SFX.uiClick(); return;
+    }
+    const names = Object.keys(SKILLS);
+    for (let i=0;i<names.length;i++){
+      const y0 = 390 + i*52;
+      if (x>=80 && x<=480 && y>=y0 && y<=y0+45){
+        selectingSkill = names[i]; SFX.uiClick(); return;
+      }
+    }
+    if (x>=80 && x<=280 && y>=H-60){ SFX.uiClick(); state="menu"; }
+  }
+}
+
+function menuButtonRects(){
+  return [
+    {x:200, y:190, w:400, h:36, action:()=>{ state="training"; startTraining(); }},
+    {x:200, y:226, w:400, h:36, action:()=>{ state="battle"; startBattle(); }},
+    {x:200, y:262, w:400, h:36, action:()=>{ state="shop"; }},
+    {x:200, y:298, w:400, h:36, action:()=>{ state="loadout"; startPlayerForLoadout(); }},
+    {x:200, y:334, w:400, h:36, action:()=>{ state="settings"; settingsColorIdx = PLAYER_COLORS.indexOf(GAME_SETTINGS.player_color); }}
+  ];
+}
+
+function drawMenu(){
+  ctx.fillStyle=rgb(DARK); ctx.fillRect(0,0,W,H);
+  ctx.fillStyle=rgb(YELLOW);
+  ctx.font="bold 36px Arial"; ctx.textAlign="center";
+  ctx.fillText("BATTLE ARENA", W/2, 90);
+  ctx.textAlign="left"; ctx.font="20px Arial";
+  const opts = [
+    "[1] Training Level","[2] Battle","[3] Shop","[4] Loadout","[5] Settings"
+  ];
+  const btns = menuButtonRects();
+  opts.forEach((o,i)=>{
+    ctx.fillStyle="rgb(50,50,70)";
+    ctx.fillRect(btns[i].x, btns[i].y, btns[i].w, btns[i].h);
+    ctx.strokeStyle="white"; ctx.lineWidth=2;
+    ctx.strokeRect(btns[i].x, btns[i].y, btns[i].w, btns[i].h);
+    ctx.fillStyle="white";
+    ctx.fillText(o, btns[i].x+15, btns[i].y+24);
+  });
+  ctx.fillStyle=rgb(CYAN);
+  ctx.font="16px Arial";
+  ctx.fillText("Current mode: "+GAME_SETTINGS.mode.toUpperCase(), 200, 390);
+  ctx.fillStyle="white";
+  ctx.fillText("ENEMIES: "+Object.keys(ENEMIES).join(", "), 200, 420);
+  ctx.fillText("SKILLS: "+Object.keys(SKILLS).join(", "), 200, 450);
+  ctx.fillStyle=rgb(YELLOW);
+  ctx.fillText("Tap an option to play", 200, 500);
+}
+
+function startTraining(){
+  currentPlayer = new Player();
+  currentPlayer.owned_skills = ["Fireball","Strike","Fake","Allied Robots"];
+  currentPlayer.equipped   = ["Fireball","Strike","Fake","Allied Robots"];
+  projectiles = []; enemies = [];
+  trainingStage = 0;
+  trainingMessages = [
+    "WELCOME TO TRAINING!","",
+    "MOVE: drag on the screen to move.",
+    "AIM & SHOOT: tap a skill button",
+    "  to cast it toward your finger.","",
+    "The WHITE TRIANGLE is a dummy.",
+    "It never moves or attacks.","",
+    "Tap CONTINUE to proceed."
+  ];
+  AUDIO.say("Welcome to training");
+}
+function drawTraining(){
+  ctx.fillStyle=rgb(DARK); ctx.fillRect(0,0,W,H);
+  const dummy = {x: W-180, y: H/2, radius: 26};
+  ctx.fillStyle="white";
+  ctx.beginPath();
+  ctx.moveTo(dummy.x, dummy.y-dummy.radius);
+  ctx.lineTo(dummy.x-dummy.radius, dummy.y+dummy.radius);
+  ctx.lineTo(dummy.x+dummy.radius, dummy.y+dummy.radius);
+  ctx.closePath(); ctx.fill();
+  ctx.strokeStyle="black"; ctx.lineWidth=2; ctx.stroke();
+
+  currentPlayer.draw(ctx);
+  for (const a of currentPlayer.allies) a.draw(ctx);
+  for (const o of currentPlayer.fake_orbs) o.draw(ctx);
+  for (const pr of projectiles){
+    if (pr.is_flash){
+      ctx.strokeStyle=rgb(pr.color); ctx.lineWidth=3;
+      ctx.beginPath(); ctx.arc(pr.x,pr.y,pr.radius,0,Math.PI*2); ctx.stroke();
+    } else pr.draw(ctx);
+  }
+  drawSkillButtons(currentPlayer);
+
+  ctx.fillStyle="rgba(20,20,30,0.95)";
+  ctx.fillRect(W/2-300, 20, 600, 260);
+  ctx.strokeStyle=rgb(CYAN); ctx.lineWidth=2;
+  ctx.strokeRect(W/2-300, 20, 600, 260);
+  ctx.fillStyle="white"; ctx.font="20px Arial"; ctx.textAlign="left";
+  trainingMessages.forEach((line,i)=>{
+    ctx.fillText(line, W/2-280, 50 + i*24);
+  });
+
+  ctx.fillStyle="rgb(50,120,50)";
+  ctx.fillRect(W/2-100, H-70, 200, 40);
+  ctx.strokeStyle="white"; ctx.lineWidth=2;
+  ctx.strokeRect(W/2-100, H-70, 200, 40);
+  ctx.fillStyle="white"; ctx.font="20px Arial"; ctx.textAlign="center";
+  ctx.fillText("CONTINUE", W/2, H-42);
+
+  ctx.textAlign="left";
+  ctx.fillStyle=rgb(YELLOW);
+  ctx.fillText("MODE: "+GAME_SETTINGS.mode.toUpperCase(), W-180, 40);
+}
+function advanceTraining(){
+  trainingStage++;
+  if (trainingStage===1){
+    trainingMessages = [
+      "LESSON 2: PRACTICE!","",
+      "Try each skill on the dummy:",
+      " Fireball  -> single projectile",
+      " Strike    -> crash AOE on target",
+      " Fake      -> 8s null mode + 2 orbs",
+      " Allied Robots -> 2 grey ally triangles","",
+      "Tap CONTINUE to leave."
+    ];
+    AUDIO.say("Lesson two. Practice your skills.");
+  } else if (trainingStage>=2){
+    state="menu";
+  }
+}
+
+function startBattle(){
+  currentPlayer = new Player();
+  currentPlayer.owned_skills = ["Fireball","Strike","Fake","Allied Robots"];
+  currentPlayer.equipped   = ["Fireball","Strike","Fake","Allied Robots"];
+  projectiles = []; enemies = [];
+  wave = 0; spawnTimer = 0; attackLimit = {};
+  AUDIO.say("Battle start!");
+}
+function drawBattle(){
+  ctx.fillStyle=rgb(DARK); ctx.fillRect(0,0,W,H);
+  currentPlayer.draw(ctx);
+  for (const a of currentPlayer.allies) a.draw(ctx);
+  for (const o of currentPlayer.fake_orbs) o.draw(ctx);
+  for (const en of enemies) en.draw(ctx);
+  for (const pr of projectiles){
+    if (pr.is_flash){
+      ctx.strokeStyle=rgb(pr.color); ctx.lineWidth=3;
+      ctx.beginPath(); ctx.arc(pr.x,pr.y,pr.radius,0,Math.PI*2); ctx.stroke();
+    } else pr.draw(ctx);
+  }
+  drawSkillButtons(currentPlayer);
+
+  ctx.textAlign="left"; ctx.font="20px Arial";
+  ctx.fillStyle=rgb(GREEN);  ctx.fillText("HP: "+currentPlayer.hp, 20, 28);
+  ctx.fillStyle=rgb(YELLOW); ctx.fillText("Coins: "+currentPlayer.coins, 20, 58);
+  ctx.fillStyle=rgb(CYAN);   ctx.fillText("Wave: "+wave, 20, 88);
+  ctx.fillStyle=rgb(YELLOW);
+  ctx.fillText("MODE: "+GAME_SETTINGS.mode.toUpperCase(), W-180, 28);
+}
+
+function updateCombat(){
+  const p = currentPlayer;
+  if (pointer.down && GAME_SETTINGS.mode==="touch"){
+    let onButton = false;
+    for (const {rect} of skillButtonRects(p)){
+      if (pointer.x>=rect.x && pointer.x<=rect.x+rect.w &&
+          pointer.y>=rect.y && pointer.y<=rect.y+rect.h){
+        onButton = true; break;
+      }
+    }
+    if (!onButton){
+      const dx = pointer.x - p.x, dy = pointer.y - p.y;
+      const d = Math.hypot(dx,dy);
+      if (d > 4){ p.x += (dx/d)*p.speed; p.y += (dy/d)*p.speed; }
+    }
+  }
+  if (keysDown["KeyA"]||keysDown["ArrowLeft"])  p.x-=p.speed;
+  if (keysDown["KeyD"]||keysDown["ArrowRight"]) p.x+=p.speed;
+  if (keysDown["KeyW"]||keysDown["ArrowUp"])    p.y-=p.speed;
+  if (keysDown["KeyS"]||keysDown["ArrowDown"])  p.y+=p.speed;
+  p.x = Math.max(p.radius, Math.min(W-p.radius, p.x));
+  p.y = Math.max(p.radius, Math.min(H-p.radius, p.y));
+  p.update_cooldowns();
+
+  handleTouchInput(p, projectiles, enemies);
+
+  for (const pr of projectiles){
+    if (pr.is_flash){ pr.lifetime--; if (pr.lifetime<=0) pr.alive=false; }
+    else pr.update();
+  }
+  projectiles = projectiles.filter(pr=>pr.alive);
+
+  for (const orb of p.fake_orbs) orb.update(enemies, projectiles, 0.05);
+
+  for (const a of p.allies) a.update(p.x,p.y,enemies,projectiles);
+  if (p.allies.length && !p.allies.some(a=>a.alive)){
+    p.allies = [];
+    p.ally_skill_reloading = true;
+    p.ally_reload_timer = 300;
+    delete p.cooldowns["Allied Robots"];
+    SFX.allyBreak();
+  }
+  for (const k in attackLimit){
+    attackLimit[k].timer++;
+    if (attackLimit[k].timer>=60){
+      attackLimit[k].timer=0; attackLimit[k].count=0;
+    }
+  }
+}
+
+function battleTick(){
+  const p = currentPlayer;
+  spawnTimer++;
+  if (spawnTimer>90){
+    spawnTimer=0; wave++;
+    const kinds = Object.keys(ENEMIES);
+    enemies.push(new Enemy(kinds[Math.floor(Math.random()*kinds.length)]));
+  }
+  updateCombat();
+
+  for (const en of enemies){
+    let target = p, td = Math.hypot(p.x-en.x, p.y-en.y);
+    for (const a of p.allies){
+      if (!a.alive) continue;
+      const d2 = Math.hypot(a.x-en.x, a.y-en.y);
+      if (d2 < td){ td = d2; target = a; }
+    }
+    en.update(target.x, target.y, enemies);
+
+    if (td < en.radius + (target===p ? p.radius : target.radius)){
+      if (target===p){
+        if (p.fake_timer<=0){
+          if (!attackLimit[en.kind]) attackLimit[en.kind]={count:0,timer:0};
+          if (attackLimit[en.kind].count < 3){
+            en.attack_timer++;
+            if (en.attack_timer>30){
+              en.attack_timer=0;
+              p.hp -= en.damage;
+              attackLimit[en.kind].count++;
+              SFX.hurt();
+            }
+          }
         }
       } else {
-        ctx.fillStyle = canAfford ? "#ffd166" : "#666"; ctx.font = "bold 12px Helvetica"; ctx.textAlign = "center";
-        ctx.fillText(`购买 ${s.cost}`, x+bw/2, startY+bh-45);
-        ctx.textAlign = "left";
-        if (canAfford) {
-          this.buttons.push({ x, y: startY, w: bw, h: bh, action: () => {
-            if (this.marks >= s.cost && !this.ownedSkills[key]) { this.marks -= s.cost; this.ownedSkills[key] = true; }
-          }});
+        en.attack_timer++;
+        if (en.attack_timer>40){
+          en.attack_timer=0;
+          target.hp -= Math.floor(en.damage/2);
         }
       }
-    });
-    this.drawBtn((W-160)/2, startY+bh+15, 160, 45, "#ff2e63", "← 返回");
-    this.buttons.push({ x: (W-160)/2, y: startY+bh+15, w: 160, h: 45, action: () => { this.state = "difficulty"; } });
-  }
-
-  drawSkillIcon(cx, cy, r, key) {
-    ctx.save();
-    ctx.strokeStyle = "#ddd"; ctx.fillStyle = "#ddd"; ctx.lineWidth = 3;
-    const s = r;
-    if (key === "shield") {
-      ctx.beginPath();
-      ctx.moveTo(cx, cy-s); ctx.lineTo(cx+s*0.7, cy-s*0.4); ctx.lineTo(cx+s*0.6, cy+s*0.4);
-      ctx.lineTo(cx, cy+s); ctx.lineTo(cx-s*0.6, cy+s*0.4); ctx.lineTo(cx-s*0.7, cy-s*0.4);
-      ctx.closePath(); ctx.fill();
-    } else if (key === "strike") {
-      ctx.beginPath();
-      ctx.moveTo(cx, cy-s); ctx.lineTo(cx+s*0.4, cy); ctx.lineTo(cx, cy+s); ctx.lineTo(cx-s*0.4, cy);
-      ctx.closePath(); ctx.fill();
-    } else if (key === "lockon") {
-      ctx.beginPath(); ctx.arc(cx, cy, s*0.7, 0, Math.PI*2); ctx.stroke();
-      ctx.beginPath(); ctx.arc(cx, cy, s*0.3, 0, Math.PI*2); ctx.fill();
-    } else if (key === "fake") {
-      ctx.beginPath(); ctx.arc(cx, cy, s, 0, Math.PI*2); ctx.stroke();
-      ctx.beginPath(); ctx.arc(cx, cy, s*0.55, 0, Math.PI*2); ctx.stroke();
-    } else if (key === "help") {
-      for (let i = 0; i < 3; i++) {
-        const a = i*Math.PI*2/3 - Math.PI/2;
-        const px = cx+Math.cos(a)*s*0.6, py = cy+Math.sin(a)*s*0.6;
-        ctx.beginPath(); ctx.arc(px, py, s*0.25, 0, Math.PI*2); ctx.fill();
+    }
+    for (const pr of projectiles){
+      if (pr.is_flash) continue;
+      if (Math.hypot(pr.x-en.x, pr.y-en.y) < pr.radius+en.radius){
+        en.hp -= pr.damage; pr.alive=false;
+        SFX.hit();
       }
     }
-    ctx.restore();
   }
 
-  drawBtn(x, y, w, h, color, label) {
-    ctx.fillStyle = "#1a1a2e"; ctx.fillRect(x, y, w, h);
-    ctx.strokeStyle = color; ctx.lineWidth = 2; ctx.strokeRect(x, y, w, h);
-    ctx.fillStyle = color; ctx.font = "bold 14px Helvetica";
-    ctx.textAlign = "center"; ctx.textBaseline = "middle";
-    ctx.fillText(label, x + w/2, y + h/2);
-    ctx.textAlign = "left"; ctx.textBaseline = "alphabetic";
-  }
+  let killed = 0;
+  for (const en of enemies){ if (en.hp<=0){ p.coins += en.reward; killed++; } }
+  if (killed > 0) SFX.coin();
 
-  drawJoystick(j, activeColor, inactiveColor) {
-    ctx.strokeStyle = j.active ? activeColor : inactiveColor; ctx.lineWidth = 3;
-    ctx.beginPath(); ctx.arc(j.cx, j.cy, j.r, 0, Math.PI*2); ctx.stroke();
-    if (j.active) { ctx.beginPath(); ctx.moveTo(j.cx, j.cy); ctx.lineTo(j.kx, j.ky); ctx.strokeStyle = activeColor; ctx.stroke(); }
-    const kr = j.r*0.35;
-    ctx.beginPath(); ctx.arc(j.kx, j.ky, kr, 0, Math.PI*2);
-    ctx.fillStyle = j.active ? activeColor : inactiveColor; ctx.fill();
-  }
+  enemies = enemies.filter(e=>e.hp>0);
+  projectiles = projectiles.filter(pr=>pr.alive);
+  p.allies = p.allies.filter(a=>a.alive);
 
-  drawSkillButton(btn, symbol, label, cdFrac, pressed, activeGlow = false) {
-    const r = this.skillR;
-    ctx.beginPath(); ctx.arc(btn.cx, btn.cy, r, 0, Math.PI*2);
-    ctx.fillStyle = pressed ? "#2a2a4e" : "#1a1a2e"; ctx.fill();
-    ctx.strokeStyle = activeGlow ? "#00ff88" : "#555"; ctx.lineWidth = activeGlow ? 3 : 2; ctx.stroke();
-    if (cdFrac > 0) {
-      ctx.beginPath(); ctx.moveTo(btn.cx, btn.cy);
-      ctx.arc(btn.cx, btn.cy, r, -Math.PI/2, -Math.PI/2 + cdFrac*Math.PI*2);
-      ctx.closePath(); ctx.fillStyle = "rgba(11,12,16,0.85)"; ctx.fill();
+  if (p.hp<=0){ SFX.victory(); AUDIO.say("Game over"); state="menu"; }
+}
+
+function drawSkillButtons(p){
+  for (const {name,rect} of skillButtonRects(p)){
+    ctx.fillStyle=rgb(GRAY);
+    ctx.fillRect(rect.x,rect.y,rect.w,rect.h);
+    ctx.strokeStyle="white"; ctx.lineWidth=2;
+    ctx.strokeRect(rect.x,rect.y,rect.w,rect.h);
+    ctx.fillStyle="white"; ctx.font="13px Arial"; ctx.textAlign="left";
+    ctx.fillText(name, rect.x+6, rect.y+18);
+    const bind = prettyKeyName(GAME_SETTINGS.keybinds[name]);
+    ctx.fillStyle=rgb(YELLOW);
+    ctx.fillText("["+bind+"]", rect.x+6, rect.y+40);
+    if (p.cooldowns[name]){
+      ctx.fillStyle=rgb(RED); ctx.font="20px Arial";
+      ctx.fillText(Math.floor(p.cooldowns[name]/60)+1, rect.x+6, rect.y+62);
     }
-    ctx.save(); ctx.globalAlpha = 0.7; ctx.fillStyle = "#dddddd";
-    const s = r*0.5;
-    if (symbol === "rocket") {
-      ctx.beginPath();
-      ctx.moveTo(btn.cx, btn.cy-s); ctx.lineTo(btn.cx+s*0.5, btn.cy);
-      ctx.lineTo(btn.cx+s*0.3, btn.cy+s*0.6); ctx.lineTo(btn.cx-s*0.3, btn.cy+s*0.6);
-      ctx.lineTo(btn.cx-s*0.5, btn.cy); ctx.closePath(); ctx.fill();
-    } else if (symbol === "power") {
-      ctx.beginPath();
-      for (let i = 0; i < 8; i++) {
-        const a = i*Math.PI/4; const rr = r*(i%2===0?0.5:0.25);
-        const px = btn.cx+Math.cos(a)*rr, py = btn.cy+Math.sin(a)*rr;
-        if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
-      }
-      ctx.closePath(); ctx.fill();
-    } else if (symbol === "shield") {
-      ctx.beginPath();
-      ctx.moveTo(btn.cx, btn.cy-s); ctx.lineTo(btn.cx+s*0.7, btn.cy-s*0.4);
-      ctx.lineTo(btn.cx+s*0.6, btn.cy+s*0.4); ctx.lineTo(btn.cx, btn.cy+s);
-      ctx.lineTo(btn.cx-s*0.6, btn.cy+s*0.4); ctx.lineTo(btn.cx-s*0.7, btn.cy-s*0.4);
-      ctx.closePath(); ctx.fill();
-    } else if (symbol === "strike") {
-      ctx.beginPath();
-      ctx.moveTo(btn.cx, btn.cy-s); ctx.lineTo(btn.cx+s*0.4, btn.cy);
-      ctx.lineTo(btn.cx, btn.cy+s); ctx.lineTo(btn.cx-s*0.4, btn.cy);
-      ctx.closePath(); ctx.fill();
-    } else if (symbol === "lockon") {
-      ctx.beginPath(); ctx.arc(btn.cx, btn.cy, s*0.7, 0, Math.PI*2); ctx.stroke();
-      ctx.beginPath(); ctx.arc(btn.cx, btn.cy, s*0.3, 0, Math.PI*2); ctx.fill();
-    } else if (symbol === "fake") {
-      ctx.beginPath(); ctx.arc(btn.cx, btn.cy, s*0.8, 0, Math.PI*2); ctx.stroke();
-      ctx.beginPath(); ctx.arc(btn.cx, btn.cy, s*0.5, 0, Math.PI*2); ctx.stroke();
-    } else if (symbol === "help") {
-      for (let i = 0; i < 3; i++) {
-        const a = i*Math.PI*2/3;
-        const px = btn.cx+Math.cos(a)*s*0.6, py = btn.cy+Math.sin(a)*s*0.6;
-        ctx.beginPath(); ctx.arc(px, py, s*0.25, 0, Math.PI*2); ctx.fill();
-      }
+    if (name==="Allied Robots" && p.ally_skill_reloading){
+      ctx.fillStyle=rgb(RED); ctx.font="13px Arial";
+      ctx.fillText("RELOAD", rect.x+6, rect.y+62);
     }
-    ctx.restore();
-    ctx.fillStyle = "#aaa"; ctx.font = "10px Helvetica"; ctx.textAlign = "center";
-    ctx.fillText(label, btn.cx, btn.cy+r+12); ctx.textAlign = "left";
-  }
-
-  drawHud() {
-    const lines = [];
-    lines.push(`${this.pvpMode ? "PVP" : this.difficulty.name}  HP: ${this.player.hp}/${this.player.maxHp}  Marks: ${this.player.score}`);
-    if (!this.touchMode) lines.push("[WASD]移动 [左键]射击 [E]火箭 [C]光束 [Q]护盾 [F]冲撞 [R]锁定 [G]假影 [H]助手");
-    ctx.fillStyle = "#e0e0e0"; ctx.font = "12px Helvetica";
-    ctx.textAlign = "left"; ctx.textBaseline = "top";
-    lines.forEach((line, i) => ctx.fillText(line, 10, 10 + i*18));
-  }
-  
-  skillLabel(key) {
-    if (key === "shield") return "Q";
-    if (key === "strike") return "F";
-    if (key === "lockon") return "R";
-    if (key === "fake") return "G";
-    if (key === "help") return "H";
-    return "";
-  }
-  touchesValueHas(val) {
-      for (let v of this.touches.values()) if (v === val) return true;
-      return false;
   }
 }
 
-const game = new Game();
-function idFor(e) { return (e.pointerType === "touch" || e.pointerType === "pen") ? "t"+e.pointerId : "mouse"; }
-function getXY(e) { const r = canvas.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; }
-canvas.addEventListener("pointerdown", e => {
-  e.preventDefault();
-  const [x, y] = getXY(e);
-  game.onPointerDown(idFor(e), x, y);
-  if (e.pointerType === "mouse") game.mousePos = [x, y];
-}, { passive: false });
-canvas.addEventListener("pointermove", e => {
-  const [x, y] = getXY(e); game.onPointerMove(idFor(e), x, y);
-}, { passive: false });
-canvas.addEventListener("pointerup", e => { game.onPointerUp(idFor(e)); }, { passive: false });
-canvas.addEventListener("pointercancel", e => { game.onPointerUp(idFor(e)); }, { passive: false });
-canvas.addEventListener("touchstart", e => e.preventDefault(), { passive: false });
-canvas.addEventListener("touchmove", e => e.preventDefault(), { passive: false });
-window.addEventListener("keydown", e => {
-  game.onKey(e.key, true);
-  if ([" ", "arrowup", "arrowdown", "arrowleft", "arrowright"].includes(e.key.toLowerCase())) e.preventDefault();
-});
-window.addEventListener("keyup", e => { 
-    game.onKey(e.key, false);
-    game.onKeyUp(e.key);
-});
-canvas.addEventListener("contextmenu", e => {
-  e.preventDefault();
-  if (game.state === "playing" && !game.touchMode && game.player && game.player.isAlive && !game.player.isStriking) {
-    game.player.startRocketAim();
+function startShop(){ shopPlayer = new Player(); shopPlayer.coins = 9999; }
+function drawShop(){
+  ctx.fillStyle=rgb(DARK); ctx.fillRect(0,0,W,H);
+  ctx.fillStyle=rgb(YELLOW);
+  ctx.font="bold 36px Arial"; ctx.textAlign="center";
+  ctx.fillText("SHOP", W/2, 50);
+  ctx.textAlign="left"; ctx.font="20px Arial";
+  ctx.fillText("Coins: "+shopPlayer.coins, 30, 30);
+  const names = Object.keys(SKILLS);
+  names.forEach((name,i)=>{
+    const y = 120 + i*100;
+    ctx.fillStyle="rgb(50,50,70)";
+    ctx.fillRect(150,y,500,80);
+    ctx.strokeStyle="white"; ctx.lineWidth=2;
+    ctx.strokeRect(150,y,500,80);
+    const owned = shopPlayer.owned_skills.includes(name);
+    ctx.fillStyle = owned ? rgb(GREEN) : "white";
+    ctx.font="20px Arial";
+    ctx.fillText("["+(i+1)+"] "+name+"  Cost: "+SKILLS[name].cost, 170, y+30);
+    const desc = {
+      "Fireball":"Single projectile",
+      "Strike":"Crash AOE on target area",
+      "Fake":"8s null mode + 2 orbs (orbit/chase)",
+      "Allied Robots":"Summon 2 grey ally triangles"
+    }[name];
+    ctx.fillStyle=rgb(CYAN); ctx.font="14px Arial";
+    ctx.fillText(desc, 170, y+52);
+    ctx.fillStyle = owned ? rgb(GREEN) : "white";
+    ctx.fillText(owned?"OWNED":"Not owned", 170, y+72);
+  });
+  ctx.fillStyle=rgb(CYAN); ctx.font="18px Arial";
+  ctx.fillText("Tap a skill to buy. Tap bottom to return.", 150, H-30);
+}
+function buySkill(name){
+  if (shopPlayer.owned_skills.includes(name)) return;
+  const cost = SKILLS[name].cost;
+  if (shopPlayer.coins >= cost){
+    shopPlayer.coins -= cost;
+    shopPlayer.owned_skills.push(name);
+    SFX.coin();
   }
-});
+}
 
-resize();
-function loop() {
-  game.update();
-  game.draw();
+function startPlayerForLoadout(){
+  currentPlayer = new Player();
+  currentPlayer.owned_skills = ["Fireball","Strike","Fake","Allied Robots"];
+  currentPlayer.equipped = ["Fireball","Strike"];
+}
+function drawLoadout(){
+  ctx.fillStyle=rgb(DARK); ctx.fillRect(0,0,W,H);
+  ctx.fillStyle=rgb(YELLOW);
+  ctx.font="bold 36px Arial"; ctx.textAlign="center";
+  ctx.fillText("LOADOUT", W/2, 50);
+  ctx.textAlign="left"; ctx.font="18px Arial";
+  ctx.fillStyle="white";
+  ctx.fillText("Tap a skill to EQUIP", 80, 120);
+  ctx.fillText("Tap REMOVE to unequip last skill", 80, 145);
+  currentPlayer.owned_skills.forEach((name,i)=>{
+    const y = 180 + i*60;
+    ctx.fillStyle="rgb(50,50,70)";
+    ctx.fillRect(80,y,400,50);
+    ctx.strokeStyle = currentPlayer.equipped.includes(name) ? rgb(GREEN) : "white";
+    ctx.lineWidth=2; ctx.strokeRect(80,y,400,50);
+    ctx.fillStyle="white";
+    ctx.fillText("["+(i+1)+"] "+name, 95, y+30);
+    if (currentPlayer.equipped.includes(name)){
+      const slot = currentPlayer.equipped.indexOf(name)+1;
+      ctx.fillStyle=rgb(GREEN);
+      ctx.fillText("EQUIPPED slot "+slot, 300, y+30);
+    }
+  });
+  ctx.fillStyle=rgb(CYAN); ctx.font="18px Arial";
+  ctx.fillText("Equipped Skills & Bindings:", 520, 120);
+  currentPlayer.equipped.forEach((name,i)=>{
+    const y = 150 + i*85;
+    ctx.fillStyle="rgb(40,40,60)";
+    ctx.fillRect(520,y,240,70);
+    ctx.strokeStyle=rgb(CYAN); ctx.lineWidth=2;
+    ctx.strokeRect(520,y,240,70);
+    ctx.fillStyle="white";
+    ctx.fillText(name, 530, y+22);
+    ctx.fillStyle=rgb(YELLOW);
+    ctx.fillText("PC key: "+prettyKeyName(GAME_SETTINGS.keybinds[name]), 530, y+42);
+    ctx.fillStyle=rgb(ORANGE);
+    ctx.fillText("Touch: tap button", 530, y+62);
+  });
+  // remove button
+  ctx.fillStyle="rgb(120,50,50)";
+  ctx.fillRect(80, H-80, 200, 40);
+  ctx.strokeStyle="white"; ctx.lineWidth=2;
+  ctx.strokeRect(80, H-80, 200, 40);
+  ctx.fillStyle="white"; ctx.textAlign="center";
+  ctx.fillText("REMOVE LAST", 180, H-54);
+  ctx.textAlign="left";
+  ctx.fillStyle=rgb(CYAN);
+  ctx.fillText("Tap bottom right to return", 560, H-30);
+}
+function loadoutInput(e){
+  if (e.type==="keydown"){
+    if (e.code.startsWith("Digit")){
+      const idx = parseInt(e.code.replace("Digit","")) - 1;
+      if (idx>=0 && idx<currentPlayer.owned_skills.length){
+        const name = currentPlayer.owned_skills[idx];
+        if (!currentPlayer.equipped.includes(name))
+          currentPlayer.equipped.push(name);
+      }
+    }
+    if (e.code==="Backspace" && currentPlayer.equipped.length){
+      currentPlayer.equipped.pop();
+    }
+  }
+}
+
+function drawSettings(){
+  ctx.fillStyle=rgb(DARK); ctx.fillRect(0,0,W,H);
+  ctx.fillStyle=rgb(YELLOW);
+  ctx.font="bold 36px Arial"; ctx.textAlign="center";
+  ctx.fillText("SETTINGS", W/2, 50);
+  ctx.textAlign="left"; ctx.font="18px Arial";
+
+  ctx.fillStyle=rgb(CYAN);
+  ctx.fillText("MODE: "+GAME_SETTINGS.mode.toUpperCase(), 80, 100);
+  ctx.fillStyle="white";
+  ctx.fillText("Tap to toggle mode", 80, 130);
+  // mode toggle box
+  ctx.fillStyle="rgb(50,50,70)";
+  ctx.fillRect(80,140,260,50);
+  ctx.strokeStyle="white"; ctx.lineWidth=2;
+  ctx.strokeRect(80,140,260,50);
+  ctx.fillStyle="white";
+  ctx.fillText("Toggle Mode", 95, 170);
+
+  ctx.fillStyle=rgb(CYAN);
+  ctx.fillText("TRIANGLE CUSTOMIZE", 80, 195);
+  ctx.fillStyle="white";
+  ctx.fillText("Tap to change color", 80, 225);
+  ctx.fillStyle="rgb(50,50,70)";
+  ctx.fillRect(80,235,260,40);
+  ctx.strokeStyle="white"; ctx.strokeRect(80,235,260,40);
+  ctx.fillStyle=rgb(GAME_SETTINGS.player_color);
+  ctx.fillText("Color: "+PLAYER_COLOR_NAMES[settingsColorIdx], 95, 260);
+
+  ctx.fillStyle="white";
+  ctx.fillText("Tap to toggle extra shapes", 80, 295);
+  ctx.fillStyle="rgb(50,50,70)";
+  ctx.fillRect(80,305,260,40);
+  ctx.strokeStyle="white"; ctx.strokeRect(80,305,260,40);
+  ctx.fillStyle = GAME_SETTINGS.player_shape_extra ? rgb(GREEN) : rgb(GRAY);
+  ctx.fillText("Extra shapes: "+(GAME_SETTINGS.player_shape_extra?"ON":"OFF"), 95, 330);
+
+  // voice toggle
+  ctx.fillStyle=rgb(CYAN);
+  ctx.fillText("VOICE / SFX", W-260, 100);
+  ctx.fillStyle="white";
+  ctx.fillText("Tap to toggle sound", W-260, 130);
+  ctx.fillStyle="rgb(50,50,70)";
+  ctx.fillRect(W-260,140,220,50);
+  ctx.strokeStyle="white"; ctx.strokeRect(W-260,140,220,50);
+  ctx.fillStyle = GAME_SETTINGS.voice_enabled ? rgb(GREEN) : rgb(GRAY);
+  ctx.fillText("VOICE: "+(GAME_SETTINGS.voice_enabled?"ON":"OFF"), W-245, 170);
+
+  // preview
+  const px=550, py=280, r=30;
+  ctx.fillStyle = rgb(GAME_SETTINGS.player_color);
+  ctx.beginPath();
+  ctx.moveTo(px, py-r);
+  ctx.lineTo(px-r, py+r);
+  ctx.lineTo(px+r, py+r);
+  ctx.closePath(); ctx.fill();
+  ctx.strokeStyle="white"; ctx.lineWidth=2; ctx.stroke();
+  if (GAME_SETTINGS.player_shape_extra){
+    ctx.fillStyle="white";
+    ctx.beginPath(); ctx.arc(px, py-5, 6, 0, Math.PI*2); ctx.fill();
+    ctx.strokeStyle="white"; ctx.lineWidth=3;
+    ctx.beginPath(); ctx.moveTo(px-14, py+14);
+    ctx.lineTo(px+14, py+14); ctx.stroke();
+  }
+
+  ctx.fillStyle="white"; ctx.font="18px Arial";
+  ctx.fillText("PC KEYBINDS (tap to rebind):", 80, 365);
+  Object.keys(SKILLS).forEach((name,i)=>{
+    const y = 390 + i*52;
+    ctx.fillStyle="rgb(50,50,70)";
+    ctx.fillRect(80,y,400,45);
+    ctx.strokeStyle = (selectingSkill===name) ? rgb(ORANGE) : "white";
+    ctx.lineWidth=2; ctx.strokeRect(80,y,400,45);
+    ctx.fillStyle="white"; ctx.font="14px Arial";
+    ctx.fillText("["+(i+1)+"] "+name, 95, y+28);
+    if (selectingSkill===name){
+      ctx.fillStyle=rgb(ORANGE);
+      ctx.fillText("Press a key...", 300, y+28);
+    } else {
+      ctx.fillStyle=rgb(YELLOW);
+      ctx.fillText("Key: "+prettyKeyName(GAME_SETTINGS.keybinds[name]), 300, y+28);
+    }
+  });
+  ctx.fillStyle=rgb(CYAN); ctx.font="18px Arial";
+  ctx.fillText("Tap bottom left to return", 80, H-20);
+}
+function settingsInput(e){
+  if (e.type==="keydown"){
+    if (selectingSkill !== null){
+      GAME_SETTINGS.keybinds[selectingSkill] = e.code;
+      selectingSkill = null; return;
+    }
+    if (e.code==="KeyM"){
+      GAME_SETTINGS.mode = GAME_SETTINGS.mode==="pc" ? "touch" : "pc";
+    }
+    if (e.code==="KeyC"){
+      settingsColorIdx = (settingsColorIdx+1) % PLAYER_COLORS.length;
+      GAME_SETTINGS.player_color = PLAYER_COLORS[settingsColorIdx];
+    }
+    if (e.code==="KeyS"){
+      GAME_SETTINGS.player_shape_extra = !GAME_SETTINGS.player_shape_extra;
+    }
+    if (e.code.startsWith("Digit")){
+      const idx = parseInt(e.code.replace("Digit","")) - 1;
+      const names = Object.keys(SKILLS);
+      if (idx>=0 && idx<names.length) selectingSkill = names[idx];
+    }
+  }
+}
+
+window.addEventListener("keydown", e => {
+  if (e.code==="Escape"){ state="menu"; return; }
+  if (state==="menu") menuInput(e);
+  else if (state==="training"){
+    if (e.code==="Enter") advanceTraining();
+    handleSkillInput(currentPlayer, e, projectiles, enemies);
+  }
+  else if (state==="battle"){
+    handleSkillInput(currentPlayer, e, projectiles, enemies);
+  }
+  else if (state==="loadout") loadoutInput(e);
+  else if (state==="settings") settingsInput(e);
+});
+function menuInput(e){
+  if (e.type==="keydown"){
+    if (e.code==="Digit1"){ state="training"; startTraining(); }
+    if (e.code==="Digit2"){ state="battle"; startBattle(); }
+    if (e.code==="Digit3"){ state="shop"; }
+    if (e.code==="Digit4"){ state="loadout"; startPlayerForLoadout(); }
+    if (e.code==="Digit5"){ state="settings"; settingsColorIdx = PLAYER_COLORS.indexOf(GAME_SETTINGS.player_color); }
+  }
+}
+
+let lastT = performance.now();
+function loop(t){
+  lastT = t;
+  if (state==="menu") drawMenu();
+  else if (state==="training"){ updateCombat(); drawTraining(); }
+  else if (state==="battle"){ battleTick(); drawBattle(); }
+  else if (state==="shop") drawShop();
+  else if (state==="loadout") drawLoadout();
+  else if (state==="settings") drawSettings();
+
+  if (state==="shop" && !shopPlayer) startShop();
   requestAnimationFrame(loop);
 }
+startShop();
 requestAnimationFrame(loop);
 </script>
 </body>
 </html>
-```
